@@ -1,0 +1,11 @@
+{
+ "unrolled_tape": 18202624,
+ "unrolled_iters": 16,
+ "cos_unrolled_vs_exact": 1.0000000000000004,
+ "norm_ratio_unrolled_vs_exact": 0.999999999878168,
+ "closed_vs_autograd_order2": 6.239141936884073e-17,
+ "one_layer_tape": 2048000,
+ "closed_form_state": 1118592,
+ "order_increment": 0,
+ "Phi": 1048576
+}

@@ -1,0 +1,8 @@
+{
+ "unrolled_tape": 85393408,
+ "unrolled_iters": 16,
+ "one_layer_tape": 20774912,
+ "closed_form_state": 4473216,
+ "order_increment": 0,
+ "Phi": 16777216
+}

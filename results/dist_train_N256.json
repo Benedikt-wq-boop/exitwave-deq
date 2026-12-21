@@ -1,0 +1,45 @@
+{
+ "gaussian,K=8": {
+  "train_init": 0.023773272363492998,
+  "train": 0.02367822187678622,
+  "test_init": 0.023502191202276604,
+  "test": 0.023502431280052402,
+  "test_with_Phi0": 0.023480828441289466,
+  "steps": 60,
+  "status": "iters",
+  "orders": [
+   4,
+   5
+  ],
+  "valid": true
+ },
+ "sparse_identity,K=8": {
+  "train_init": 0.007392896996808037,
+  "train": 0.007387392362257866,
+  "test_init": 0.007425331294367412,
+  "test": 0.007429033559507161,
+  "test_with_Phi0": 0.02271086985354676,
+  "steps": 60,
+  "status": "iters",
+  "orders": [
+   4,
+   5,
+   6
+  ],
+  "valid": true
+ },
+ "sparse_hidden_dict,K=8": {
+  "train_init": 0.025227756595092528,
+  "train": 0.025133461663454863,
+  "test_init": 0.023721727919795668,
+  "test": 0.023721376213773585,
+  "test_with_Phi0": 0.007760254790752601,
+  "steps": 60,
+  "status": "iters",
+  "orders": [
+   4,
+   5
+  ],
+  "valid": true
+ }
+}

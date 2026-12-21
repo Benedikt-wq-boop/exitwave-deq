@@ -1,0 +1,26 @@
+# Python
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Local virtual environment (machine-specific; recreate with pip install -r requirements.txt)
+.venv/
+venv/
+
+# Per-session output of the option window (experiments/tem2d_gui.py) - regenerated on every run.
+# To keep one, add it explicitly:  git add -f results/tem2d_gui_<session>.json
+results/tem2d_gui_*.json
+results/figures/
+
+# Large tensors written by experiments/tem2d.py --save
+data/
+
+# Personal Claude Code settings (shared project instructions are in CLAUDE.md)
+.claude/settings.local.json
+
+# Editor / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+desktop.ini

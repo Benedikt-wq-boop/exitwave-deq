@@ -1,0 +1,950 @@
+% =====================================================================
+%  Chapter 6: Implementation and numerical results
+%  Draft. Cross-references to Chapters 1-5 are written as plain numbers
+%  matching the current PDF; replace them by \ref{...} with your labels.
+% =====================================================================
+\providecommand{\Ssm}{\widetilde{\mathcal{S}}_\kappa}
+\providecommand{\Tpre}{\mathcal{T}}
+\providecommand{\GS}{\mathcal{G}}
+\providecommand{\sgn}{\operatorname{sgn}}
+\providecommand{\skw}{\operatorname{skew}}
+\providecommand{\tr}{\operatorname{tr}}
+\providecommand{\diag}{\operatorname{diag}}
+
+\chapter{Implementation and numerical results}\label{ch:implementation}
+
+This chapter describes the algorithm that was implemented and the numerical results it produced.
+Most of it is Chapters~2--5 put into operation: the layer is used in signal coordinates
+(Remark~3.4), the backward pass is the Neumann method of Section~3.7, the dictionary is trained by
+Algorithm~3.2 with the re-centred Cayley update of Remark~3.11, and $\tau$, $\rho$ and the loss are
+chosen as in Chapter~5. Four ingredients are new, and each is proved here before it is used:
+\begin{enumerate}
+  \item a \emph{smooth shrinkage} in place of the soft threshold (Section~\ref{sec:smooth}), which
+        removes the active-set restrictions of Assumption~3.1 and (S3);
+  \item a \emph{new anchor} $\psi^0$: a preprocessed spectral estimate refined by Gerchberg--Saxton
+        iterations (Section~\ref{sec:anchor-gs}); it is still independent of $\Phi$, so
+        Definition~2.1 and all results built on it remain valid;
+  \item an a~priori \emph{error budget} for the layer output (Section~\ref{sec:budget}), which explains
+        which parts of the reconstruction error the anchor, the data and the dictionary control;
+  \item \emph{computable error bars} for loss values from inexact forward solves, used in the line
+        search (Section~\ref{sec:impl-inexact}).
+\end{enumerate}
+Section~\ref{sec:impl-algorithm} states the complete algorithm and Section~\ref{sec:impl-numerics}
+reports the experiments. All proofs use the discrete setting of Section~1.2 only through the
+unitarity of the discrete Fourier transform, so they hold for $d$-dimensional grids with $N$ the total
+number of nodes; the experiments are one-dimensional.
+
+% ---------------------------------------------------------------------
+\section{Discrete setting and constants}\label{sec:impl-setting}
+
+Throughout this chapter we assume, in addition to (A1)--(A4):
+\begin{assumption}[Implementation setting]\label{ass:impl}
+\begin{enumerate}
+  \item[(I1)] $\Fou_d^{-1}$ is the unitary inverse discrete Fourier transform on the $N$ grid nodes.
+  \item[(I2)] The weights are pure phases: $|w_{j,k}|=1$ for all $j=1,\dots,K$ and $k=1,\dots,N$, and $K\ge2$.
+  \item[(I3)] Every sample is normalised as in Remark~5.2: $\tilde g\leftarrow\tilde g/\norm{\tilde g}_\infty$
+              and the target $\psi\leftarrow\psi/\norm{\tilde g}_\infty^{1/2}$, so that
+              $\norm{g}_\infty=g_{\max}:=\sqrt{1+\delta^2}-\delta$.
+  \item[(I4)] $\tau=\tau^\star$ (Remark~5.1), $\rho=(1+\xi)L_S$ with $\xi>0$ (Remark~5.2) and $\lambda=\nu\rho$ with $\nu>0$.
+\end{enumerate}
+\end{assumption}
+
+\begin{lemma}[Gram matrix of the measurement operator]\label{lem:gram}
+Under (I1), $A^*A=\diag\big(\sum_{j=1}^K|w_j|^2\big)$ and $\norm{A}_F^2=\sum_{j=1}^K\norm{w_j}_2^2$.
+Under (I1)--(I2), $A^*A=K\,I$, $\opnorm{A}^2=K$ and $\norm{A}_F^2=KN$.
+\end{lemma}
+\begin{proof}
+$A_j=\Fou_d^{-1}\diag(w_j)$ and $\Fou_d^{-1}$ is unitary, so
+\[
+A_j^*A_j=\diag(\bar w_j)\,\Fou_d\Fou_d^{-1}\diag(w_j)=\diag(|w_j|^2),
+\]
+and $A^*A=\sum_jA_j^*A_j$. Since $A^*A$ is diagonal and positive semidefinite, $\opnorm{A}^2$ is its largest
+diagonal entry. Finally $\norm{A}_F^2=\tr(A^*A)$. Under (I2) every diagonal entry equals $K$.
+\end{proof}
+
+\begin{corollary}[The constants of the layer]\label{cor:constants}
+Under Assumption~\ref{ass:impl}, with $\beta_g:=g_{\max}/\delta$,
+\begin{gather*}
+\tau^\star=2N,\qquad L_S=\frac{\beta_g}{N},\qquad \rho=\frac{(1+\xi)\beta_g}{N},\\
+c=\frac{1+2\beta_g}{1+2(1+\xi)\beta_g},\qquad
+\mu=\frac{2(1+\xi)\beta_g}{1+2(1+\xi)\beta_g},\qquad \kappa=\nu\mu .
+\end{gather*}
+In particular $c$, $\mu$ and $\kappa$ depend neither on $N$ nor on $K$. For $\delta=0.7$ and $\xi=1$:
+$g_{\max}=0.5207$, $\beta_g=0.7438$, $c=0.6258$, $\mu=0.7484$, and $\kappa=0.00748$ for $\nu=0.01$.
+\end{corollary}
+\begin{proof}
+Insert $\opnorm{A}^2=K$ (Lemma~\ref{lem:gram}) into $\tau^\star=2KN/\opnorm{A}^2$ and into
+(2.19), $L_S=\opnorm{A}^2\norm{g}_\infty/(KN\delta)$. Then $\tau^\star L_S=2\beta_g$ and
+$\tau^\star\rho=2(1+\xi)\beta_g$, which gives $c$ by (2.21) and $\mu=\tau\rho/(1+\tau\rho)$ by (2.17).
+Finally $\kappa=\tau\lambda/(1+\tau\rho)=\nu\,\tau\rho/(1+\tau\rho)=\nu\mu$.
+\end{proof}
+
+% ---------------------------------------------------------------------
+\section{Smooth shrinkage}\label{sec:smooth}
+
+The soft threshold $\Sk$ is not differentiable on the circles $|w|=\kappa$. Chapter~3 handles this by
+strict complementarity (Assumption~3.1) and by restricting the analysis to one smooth piece of
+$\Lcal$ ((S2)--(S3)). The implementation replaces $\Sk$ by a smooth map that is again the proximal
+map of a convex function, so that Chapters~2 and~3 apply without these restrictions.
+
+\begin{definition}[Smooth shrinkage]\label{def:smooth-shrinkage}
+For $\kappa>0$ define $s_\kappa:[0,\infty)\to[0,\infty)$ and $\Ssm:\C\to\C$ by
+\begin{equation}\label{eq:smooth-shrinkage}
+s_\kappa(r):=r\Big(1-\frac{\kappa}{\sqrt{r^2+\kappa^2}}\Big),\qquad
+\Ssm(w):=w\Big(1-\frac{\kappa}{\sqrt{|w|^2+\kappa^2}}\Big),
+\end{equation}
+so that $\Ssm(w)=s_\kappa(|w|)\,w/|w|$ for $w\neq0$ and $\Ssm(0)=0$. On vectors $\Ssm$ acts componentwise.
+\end{definition}
+
+\begin{lemma}[The radial profile]\label{lem:profile}
+$s_\kappa$ is $C^\infty$ on $[0,\infty)$ with
+\begin{gather*}
+s_\kappa(0)=0,\qquad s_\kappa'(r)=1-\frac{\kappa^3}{(r^2+\kappa^2)^{3/2}}\in[0,1),\\
+\max\{0,\,r-\kappa\}<s_\kappa(r)\le r\qquad(r>0).
+\end{gather*}
+$s_\kappa'(r)>0$ for $r>0$, so $s_\kappa$ is a strictly increasing bijection of $[0,\infty)$ onto itself.
+Its inverse $s_\kappa^{-1}$ is continuous, and $p\mapsto s_\kappa^{-1}(p)-p$ is non-decreasing, takes
+values in $[0,\kappa)$ and tends to $\kappa$ as $p\to\infty$.
+\end{lemma}
+\begin{proof}
+Smoothness holds because $r^2+\kappa^2\ge\kappa^2>0$. Differentiating
+$r\kappa(r^2+\kappa^2)^{-1/2}$ gives $\kappa(r^2+\kappa^2)^{-1/2}-\kappa r^2(r^2+\kappa^2)^{-3/2}
+=\kappa^3(r^2+\kappa^2)^{-3/2}$, hence the formula for $s_\kappa'$, which lies in $[0,1)$ and is positive
+for $r>0$. The bounds follow from $0<\kappa/\sqrt{r^2+\kappa^2}<1$ and
+$r\kappa/\sqrt{r^2+\kappa^2}<\kappa$. A continuous, strictly increasing function with $s_\kappa(0)=0$ and
+$s_\kappa(r)\ge r-\kappa\to\infty$ is a bijection of $[0,\infty)$ with continuous inverse.
+For $0\le p<q$ put $r=s_\kappa^{-1}(p)<r'=s_\kappa^{-1}(q)$. By the mean value theorem
+$q-p=s_\kappa(r')-s_\kappa(r)\le r'-r$, because $s_\kappa'\le1$; hence
+$s_\kappa^{-1}(q)-q\ge s_\kappa^{-1}(p)-p$. With $r=s_\kappa^{-1}(p)$, the bounds give
+$0\le r-s_\kappa(r)=s_\kappa^{-1}(p)-p<\kappa$, and $r-s_\kappa(r)=r\kappa/\sqrt{r^2+\kappa^2}\to\kappa$ as
+$r\to\infty$.
+\end{proof}
+
+\begin{proposition}[Smooth shrinkage is a proximal map]\label{prop:smooth-prox}
+Define $h_\kappa:[0,\infty)\to[0,\infty)$ and $\varphi_\kappa:\C\to[0,\infty)$ by
+\[
+h_\kappa(p):=\int_0^p\big(s_\kappa^{-1}(q)-q\big)\,dq,\qquad \varphi_\kappa(w):=h_\kappa(|w|).
+\]
+Then $\varphi_\kappa$ is convex, finite, $\kappa$-Lipschitz, $\varphi_\kappa\ge0$,
+$\varphi_\kappa(0)=0$, and
+\[
+\prox_{\varphi_\kappa}=\Ssm .
+\]
+\end{proposition}
+\begin{proof}
+\step{Properties of $\varphi_\kappa$} By Lemma~\ref{lem:profile} the integrand is continuous,
+non-decreasing and has values in $[0,\kappa)$. Hence $h_\kappa$ is $C^1$ on $[0,\infty)$ with
+$h_\kappa'(p)=s_\kappa^{-1}(p)-p$, non-decreasing, convex, $h_\kappa(0)=0=h_\kappa'(0)$ and
+$0\le h_\kappa(p)\le\kappa p$. A non-decreasing convex function of the convex function $|\cdot|$ is
+convex, so $\varphi_\kappa$ is convex. It is finite, non-negative, vanishes at $0$, and
+$|\varphi_\kappa(w)-\varphi_\kappa(w')|\le\kappa\,\big||w|-|w'|\big|\le\kappa|w-w'|$.
+
+\step{Reduction to the modulus} Fix $w\in\C$. For $x\in\C$ with $|x|=p$,
+$\tfrac12|x-w|^2=\tfrac12\big(p^2+|w|^2-2\Rp(\bar xw)\big)\ge\tfrac12(p-|w|)^2$ by Cauchy--Schwarz, with
+equality if and only if $x=p\,w/|w|$ (any $x$ with $|x|=p$ if $w=0$). Since $\varphi_\kappa(x)$ depends
+only on $p$,
+\[
+\min_{x\in\C}\Big\{\varphi_\kappa(x)+\tfrac12|x-w|^2\Big\}
+=\min_{p\ge0}\ q_w(p),\qquad q_w(p):=h_\kappa(p)+\tfrac12(p-|w|)^2,
+\]
+and the minimisers correspond to each other.
+
+\step{The scalar problem} $q_w$ is strictly convex (convex plus strictly convex) and $C^1$ on $[0,\infty)$
+with $q_w'(p)=s_\kappa^{-1}(p)-|w|$. If $w\neq0$, then $q_w'(p)=0$ exactly at $p^\star=s_\kappa(|w|)>0$,
+which is therefore the unique minimiser. If $w=0$, then $q_w'(p)=s_\kappa^{-1}(p)\ge0$ and $p^\star=0$.
+
+\step{Conclusion} $\prox_{\varphi_\kappa}(w)=s_\kappa(|w|)\,w/|w|=\Ssm(w)$ for $w\neq0$, and
+$\prox_{\varphi_\kappa}(0)=0=\Ssm(0)$.
+\end{proof}
+
+By Lemma~\ref{lem:profile}, $h_\kappa'(p)\uparrow\kappa$, so $\varphi_\kappa$ grows like the modulus
+$\kappa|\cdot|$ for large arguments and slower than any multiple of it near the origin:
+it penalises small coefficients less than $\kappa|\cdot|$ does, and never sets one exactly to zero.
+
+\begin{corollary}[The anchored layer with smooth shrinkage]\label{cor:smooth-layer}
+For fixed $\tau>0$ let $\kappa=\tau\lambda/(1+\tau\rho)$ and
+\begin{equation}\label{eq:smooth-regulariser}
+R_\tau(z):=\frac{1+\tau\rho}{\tau}\sum_{i=1}^N\varphi_\kappa(z_i)+\frac\rho2\norm{z-z^0}_2^2 .
+\end{equation}
+Then $R_\tau$ is proper, closed and $\rho$-strongly convex, and
+$\big(\prox_{\tau R_\tau}(y)\big)_i=\Ssm\big((y_i+\tau\rho z^0_i)/(1+\tau\rho)\big)$. Consequently the layer
+(2.18) with $\Sk$ replaced by $\Ssm$ is the prox-gradient map of $E^\tau_\Phi:=D_\Phi+R_\tau$, and the
+following results hold verbatim with $\Ssm$ in place of $\Sk$ and $E^\tau_\Phi$ in place of $E_\Phi$:
+Theorems~2.1, 2.2 and~2.3, Corollary~2.1, Lemma~3.5, and all results of Chapter~3 except those that
+use the specific form of $P$ in Lemma~3.6 or of $\bar M_\Phi$ in Lemma~3.17(iii); these are replaced by
+Lemmas~\ref{lem:smooth-jacobian} and~\ref{lem:smooth-Mbar} below. Lemma~3.8 holds with
+$\chi:=\norm{I-\widetilde P}_{\op}$, and Propositions~5.1 and~5.2 are replaced by Remark~\ref{rem:smooth-tau} and
+Proposition~\ref{prop:smooth-nontrivial}.
+\end{corollary}
+\begin{proof}
+$R_\tau$ is finite and continuous, and it is the sum of a convex function (Proposition~\ref{prop:smooth-prox})
+and $\frac\rho2\norm{\cdot-z^0}_2^2$; Steps~1--3 of the proof of Lemma~2.1 apply verbatim. For the prox,
+Step~4 of that proof applies with $\tau\lambda|s|$ replaced by $(1+\tau\rho)\varphi_\kappa(s)$: after
+completing the square, the $i$-th scalar problem is
+$\min_s\{(1+\tau\rho)\varphi_\kappa(s)+\frac{1+\tau\rho}{2}|s-w_i|^2\}$ with
+$w_i=(y_i+\tau\rho z^0_i)/(1+\tau\rho)$, whose minimiser is $\prox_{\varphi_\kappa}(w_i)=\Ssm(w_i)$.
+
+The listed results use, of the threshold, only the following properties, which $\Ssm$ shares:
+it is the proximal map of a convex function, hence firmly nonexpansive and 1-Lipschitz (Proposition~1.1);
+$|\Ssm(w)|\le|w|$ (used in Theorem~2.1(iv)); $\Ssm(0)=0$; it acts componentwise and preserves phases,
+$\Ssm(w)=\eta\,w$ with $\eta=1-\kappa/\sqrt{|w|^2+\kappa^2}\ge0$ (used in Lemmas~3.5 and~3.9); and
+$|\Ssm(w)-w|\le\kappa$ (used in Lemma~3.8(i)). Lemma~2.4
+and Theorem~2.2 use only the $\rho$-strong convexity of $R_\tau$.
+\end{proof}
+
+\begin{proposition}[No trivial equilibrium]\label{prop:smooth-nontrivial}
+With smooth shrinkage, $\zstar=0$ if and only if $\psi^0=0$.
+\end{proposition}
+\begin{proof}
+By the proof of Proposition~5.2, $\nabla D_\Phi(0)=0$, so (2.18) gives $K(0,\Phi)=\Ssm(\mu\Phi^*\psi^0)$.
+$0$ is the (unique) fixed point if and only if $K(0,\Phi)=0$. Since $\Ssm(w)=0$ only for $w=0$ and
+$\mu>0$, this holds if and only if $\Phi^*\psi^0=0$, i.e.\ $\psi^0=0$.
+\end{proof}
+So the upper bound on $\lambda/\rho$ of Proposition~5.2 is not needed with smooth shrinkage. Its price is
+the bias $|\Ssm(w)-w|=\kappa|w|/\sqrt{|w|^2+\kappa^2}$, which is quantified in Theorem~\ref{thm:budget}.
+
+\begin{lemma}[Jacobian of the smooth shrinkage]\label{lem:smooth-jacobian}
+$\Ssm$ is $C^\infty$ on $\C\cong\R^2$. Write $\varsigma:=\sqrt{|w|^2+\kappa^2}$ and $\hat w:=w/|w|$
+($\hat w:=1$ if $w=0$). Its real derivative is the symmetric $2\times2$ matrix
+\[
+D\Ssm(w)=\Big(1-\frac\kappa\varsigma\Big)I_2+\frac{\kappa|w|^2}{\varsigma^3}\,\hat w\hat w^\top
+\]
+with eigenvalues $p^{\mathrm{tan}}(w)=1-\kappa/\varsigma$ in the direction $i\hat w$ and
+$p^{\mathrm{rad}}(w)=1-\kappa^3/\varsigma^3$ in the direction $\hat w$, and
+$0\le p^{\mathrm{tan}}\le p^{\mathrm{rad}}<1$. Hence $\widetilde P:=D\Ssm(u^\star)$ is block diagonal,
+symmetric and $\norm{\widetilde P}_{\op}<1$, and (3.13), (3.14) and Lemma~3.15 hold with $\widetilde P$ in
+place of $P$.
+\end{lemma}
+\begin{proof}
+$\Ssm(w)=w-\kappa w/\varsigma$ with $\varsigma\ge\kappa>0$ smooth in the real coordinates of $w$, so
+$\Ssm$ is $C^\infty$. $D(w/\varsigma)h=h/\varsigma-w\,\Rp(\bar wh)/\varsigma^3$, and
+$\Rp(\bar wh)=|w|\,\hat w^\top h$ in real notation, which gives the matrix. For $h=\hat w$ one gets
+$1-\kappa/\varsigma+\kappa|w|^2/\varsigma^3=1-\kappa(\varsigma^2-|w|^2)/\varsigma^3=1-\kappa^3/\varsigma^3$,
+and for $h=i\hat w\perp\hat w$ one gets $1-\kappa/\varsigma$. Both lie in $[0,1)$ because
+$0<\kappa\le\varsigma$, and $\kappa^3/\varsigma^3\le\kappa/\varsigma$. The proofs of (3.13), (3.14) and of
+Lemma~3.15 use only that $P$ is symmetric with $\norm{P}_{\op}\le1$.
+\end{proof}
+
+\begin{proposition}[Global smoothness of the training loss]\label{prop:smooth-loss}
+Assume (A1)--(A4) with smooth shrinkage and the squared loss of Section~5.3 with
+$C_{\mathrm{out}}>\frac{\rho}{\rho-L_S}C_{\mathrm{in}}$ and $\norm{\psi^0}_2\le C_{\mathrm{in}}$ (Remark~5.3).
+Then for every $\Phi_b\in\UN$ the maps $\theta\mapsto\psi^\star(\iota_{\Phi_b}(\theta))$ and
+$\Lcal\circ\iota_{\Phi_b}$ are $C^\infty$ on $\uN$, with $\iota_{\Phi_b}=\mathrm{Cay}(\cdot)\Phi_b$ as in (3.12), and the
+gradient of $\Lcal\circ\iota_{\Phi_b}$ is Lipschitz on every compact convex subset of $\uN$. In particular Assumption~3.1 holds at every $\Phi\in\UN$, and the
+Lipschitz requirement of (S2) and condition (S3) hold on every compact $\mathcal K$, without restriction
+to a fixed active set.
+\end{proposition}
+\begin{proof}
+$\varphi_\delta(a)=\sqrt{|a|^2+\delta^2}-\delta$ is $C^\infty$, so $D$ and $u(\psi)$ are $C^\infty$, and by
+Lemma~\ref{lem:smooth-jacobian} so is $(\psi,\Phi)\mapsto K(\psi,\Phi)=\Phi\,\Ssm(\Phi^*u(\psi))$ on
+$\C^N\times\C^{N\times N}$, and so is $F(\psi,\theta):=\psi-K(\psi,\iota_{\Phi_b}(\theta))$ on $\C^N\times\uN$, since the
+Cayley transform is $C^\infty$. For every $\theta$, $\iota_{\Phi_b}(\theta)\in\UN$, so the layer has a unique fixed
+point $\psi^\star(\theta)$ (Corollary~\ref{cor:smooth-layer}, Lemma~3.5(iv)) and $\norm{J_z}_{\op}\le c<1$ there
+(Lemma~3.2). As in Proposition~3.1, the implicit function theorem gives that $\theta\mapsto\psi^\star(\theta)$
+is $C^1$ with $D\psi^\star(\theta)=(I-J_z)^{-1}J_\theta$, where $J_z,J_\theta$ are evaluated at
+$(\psi^\star(\theta),\theta)$. The right-hand side is a composition of $C^\infty$ maps (inversion is $C^\infty$
+on invertible operators) with the $C^1$ map $\theta\mapsto(\psi^\star(\theta),\theta)$, hence $C^1$; so
+$\psi^\star$ is $C^2$, and by induction $C^\infty$. The fixed-point bound of Theorem~2.1(iv) holds by Corollary~\ref{cor:smooth-layer},
+so $\norm{\psi^\star}_2\le\frac{\rho}{\rho-L_S}\norm{\psi^0}_2<C_{\mathrm{out}}$, the clipping is the
+identity near $\psi^\star$, and $\Lcal\circ\iota_{\Phi_b}=\frac12\norm{\psi^\star(\cdot)-\psi}_2^2$ is $C^\infty$. A $C^2$ function has a
+Lipschitz gradient on compact convex sets by the mean value theorem. Assumption~3.1 requires $K$ to be $C^1$ near the fixed point and the clipping to be
+inactive, both shown above.
+\end{proof}
+
+\begin{proposition}[Semialgebraicity]\label{prop:smooth-semialgebraic}
+Under the assumptions of Proposition~\ref{prop:smooth-loss}, for every $\Phi_b\in\UN$ the function
+$\theta\mapsto\Lcal(\mathrm{Cay}(\theta)\Phi_b)$ is semialgebraic on $\uN$. Hence (S5) holds with a
+desingularizer of power form (Theorems~3.6 and~3.7 applied on bounded open subsets of $\uN$), and the
+results of Section~3.8 apply to Algorithm~3.2 with smooth shrinkage, subject to Remark~3.11.
+\end{proposition}
+\begin{proof}
+We describe the graph of $\theta\mapsto\psi^\star(\mathrm{Cay}(\theta)\Phi_b)$ by a first-order formula.
+Identify all complex quantities with pairs of reals. Consider the set of tuples
+$(\theta,Q,\Phi,\psi,a,t,\eta,y,\varsigma,\zeta)$ with $\theta\in\uN$, $Q,\Phi\in\C^{N\times N}$,
+$\psi,y\in\C^N$, $a\in\C^{KN}$, $t,\eta\in\R^{KN}$, $\varsigma,\zeta\in\R^N$, satisfying the polynomial
+equations and inequalities
+\begin{align*}
+&Q(I-\tfrac12\theta)=I+\tfrac12\theta,\qquad \Phi=Q\Phi_b,\qquad a=A\psi,\\
+&t_r\ge0,\quad t_r^2=|a_r|^2+\delta^2,\quad \eta_rt_r=1\qquad(r=1,\dots,KN),\\
+&(1+\tau\rho)\,y=\psi-\tfrac{\tau}{KN}A^*\big(a\odot(1-(g+\delta)\odot\eta)\big)+\tau\rho\,\psi^0,\\
+&w:=\Phi^*y,\qquad \varsigma_i\ge0,\quad\varsigma_i^2=|w_i|^2+\kappa^2,\quad\zeta_i\varsigma_i=1\qquad(i=1,\dots,N),\\
+&\psi=\Phi\big(w\odot(1-\kappa\zeta)\big).
+\end{align*}
+The second and third lines say $y=u(\psi)$: they give $t=\sqrt{|a|^2+\delta^2}$, $\eta=1/t$ and
+$\nabla D(\psi)=\frac1{KN}A^*\big(a\odot(1-(g+\delta)/t)\big)$ (proof of Lemma~3.15), and multiplying the definition
+of $u$ by $1+\tau\rho$ gives $(1+\tau\rho)u(\psi)=\psi-\tau\nabla D(\psi)+\tau\rho\,\psi^0$, because
+$(1+\tau\rho)\mu=\tau\rho$. The fourth and fifth lines say
+$\psi=\Phi\Ssm(\Phi^*u(\psi))$. The first line says $Q=\mathrm{Cay}(\theta)$. This set is semialgebraic
+(Proposition~3.7), and its projection onto $(\theta,\psi)$ is semialgebraic by Theorem~3.5. Since
+$\mathrm{Cay}(\theta)\Phi_b\in\UN$, the layer has exactly one fixed point (Corollary~\ref{cor:smooth-layer},
+Lemma~3.5(iv)), so the projection is the graph of $\theta\mapsto\psi^\star(\mathrm{Cay}(\theta)\Phi_b)$.
+Composing with the polynomial $\psi\mapsto\frac12\norm{\psi-\psi_{\mathrm{target}}}_2^2$ keeps it semialgebraic
+(Proposition~3.8). The function is $C^\infty$ by Proposition~\ref{prop:smooth-loss}, so Theorems~3.6 and~3.7
+apply on every bounded open subset of $\uN$.
+\end{proof}
+The proof avoids the energy $E^\tau_\Phi$, whose term $\varphi_\kappa$ is defined by an integral; only the
+fixed-point equation, which is algebraic, is used.
+
+\begin{remark}[$\tau$ is no longer inert]\label{rem:smooth-tau}
+The proof of Proposition~5.1 uses that the fixed point minimises an energy that does not depend on $\tau$.
+$R_\tau$ in \eqref{eq:smooth-regulariser} depends on $\tau$ through the factor $(1+\tau\rho)/\tau$ and through
+$\kappa$, so the argument does not transfer, and the fixed point does depend on $\tau$ in general.
+Numerically (Section~\ref{sec:impl-verification}) halving $\tau$ changes $\psi^\star$ by a relative amount of
+$3.8\cdot10^{-5}\text{--}4.1\cdot10^{-5}$ with smooth shrinkage and by $4.8\cdot10^{-13}$, i.e.\ at the solver tolerance,
+with the soft threshold. We keep $\tau=\tau^\star$ for the reason of Remark~5.1 (best contraction factor);
+the layer is then defined with this $\tau$, and $\tau$ is not trained.
+\end{remark}
+
+% ---------------------------------------------------------------------
+\section{The anchor}\label{sec:anchor-gs}
+
+Definition~2.1 only requires the anchor $\psi^0$ to be computed from the data alone. The spectral estimate of
+Section~4.1 satisfies this, but it is poor for the measurement operators of Assumption~\ref{ass:impl}
+(Section~\ref{sec:impl-anchors}: relative error above~$1$ for $K=4$). By Theorem~\ref{thm:budget} below, the
+error of the anchor enters the error of the output with a factor $\rho/(\rho-L_S)\ge1$, so the anchor is
+replaced by a better data-only estimate in two steps.
+
+\begin{definition}[Preprocessed spectral estimate]\label{def:spectral-opt}
+Let $K\ge2$, $I:=(g+\delta)^2-\delta^2=\tilde g\neq0$ (the normalised intensities, Section~4.1, step~(1)),
+$y:=I/\big(\frac1{KN}\sum_rI_r\big)$ and
+\[
+\Tpre(y):=\frac{y-1}{y+\sqrt K-1},\qquad
+Y_\Tpre:=A^*\diag\big(\Tpre(y)\big)A,\qquad
+\widehat Y_\Tpre:=Y_\Tpre+\frac{K}{\sqrt K-1}\,I_N .
+\]
+$\psi_{\mathrm{spec}}:=m_0v$, where $m_0$ is the scale of Section~4.1 and $v$ is the unit leading
+eigenvector of $\widehat Y_\Tpre$, approximated by the power method of Section~4.1 from a fixed start
+vector~$v^{(0)}$.
+\end{definition}
+The function $\Tpre$ is the preprocessing proposed in \cite{Luo2019optimal} for i.i.d.\ Gaussian
+measurement vectors, with the sampling ratio $KN/N=K$. Our $A$ is structured, so no optimality is
+claimed; the choice is justified by the results of Section~\ref{sec:impl-anchors}.
+
+\begin{lemma}[The shifted spectral matrix]\label{lem:shift}
+$\Tpre$ is increasing on $[0,\infty)$ with values in $\big[-\frac1{\sqrt K-1},1\big)$.
+$\widehat Y_\Tpre$ is Hermitian positive semidefinite, and $Y_\Tpre$ and $\widehat Y_\Tpre$ have the same
+eigenvectors, ordered in the same way.
+\end{lemma}
+\begin{proof}
+$\Tpre'(y)=\sqrt K/(y+\sqrt K-1)^2>0$ and $\Tpre(0)=-1/(\sqrt K-1)$, $\Tpre(y)\to1$ as $y\to\infty$.
+By Lemma~\ref{lem:gram}, $\frac K{\sqrt K-1}I_N=A^*\diag\big(\frac1{\sqrt K-1}\big)A$, hence
+$\widehat Y_\Tpre=A^*\diag\big(\Tpre(y)+\frac1{\sqrt K-1}\big)A$ with a non-negative diagonal, which is
+positive semidefinite. A shift by a multiple of the identity changes neither eigenvectors nor their order.
+\end{proof}
+The power method needs a positive semidefinite matrix, or at least one whose largest eigenvalue is also
+largest in modulus; the shift ensures this. As in Section~4.1, it converges to $v$ if the leading
+eigenvalue is simple and $v^{(0)}$ is not orthogonal to $v$.
+
+\begin{definition}[Gerchberg--Saxton refinement]\label{def:gs}
+Let $b:=\sqrt{I}\in\R^{KN}_{\ge0}$, $\sgn(a):=a/|a|$ for $a\neq0$ and $\sgn(0):=1$, componentwise. Under
+(I1)--(I2) define
+\[
+\GS(\psi):=\frac1K\,A^*\big(b\odot\sgn(A\psi)\big),\qquad \psi_0:=\psi_{\mathrm{spec}},\quad
+\psi_{t+1}:=\GS(\psi_t),
+\]
+and the anchor $\psi^0:=Q(\psi_T)$ for a fixed number $T$ of iterations, with the phase normalisation $Q$
+of Section~5.3.
+\end{definition}
+$\GS$ is the Gerchberg--Saxton, or error-reduction, iteration \cite{GerchbergSaxton1972,Fienup1982} for $K$
+measurement planes: replace the moduli in every plane by the measured ones, and return to the object by the
+least-squares inverse of $A$, which is $(A^*A)^{-1}A^*=\frac1KA^*$ by Lemma~\ref{lem:gram}.
+
+\begin{proposition}[Properties of the refinement]\label{prop:gs}
+Let $F(\psi):=\frac12\big\|\,|A\psi|-b\,\big\|_2^2$ be the amplitude misfit. Under (I1)--(I2):
+\begin{enumerate}
+\item[(i)] $F(\psi_{t+1})\le F(\psi_t)$ for all $t\ge0$;
+\item[(ii)] $\norm{\psi_t}_2\le\big(\frac1K\sum_rI_r\big)^{1/2}$ for all $t\ge1$;
+\item[(iii)] if the data are exact, $I=|A\psi_{\mathrm{true}}|^2$, then $\norm{\psi_t}_2\le\norm{\psi_{\mathrm{true}}}_2$
+for all $t\ge1$, and $\psi_{\mathrm{true}}$ is a fixed point of $\GS$.
+\end{enumerate}
+\end{proposition}
+\begin{proof}
+\step{A variational form of $F$} For $a\in\C$ and $\beta\ge0$,
+$\min_{|\vartheta|=1}|a-\beta\vartheta|^2=(|a|-\beta)^2$, attained at $\vartheta=\sgn(a)$: for $a\ne0$ by
+Cauchy--Schwarz, $|a-\beta\vartheta|^2=|a|^2+\beta^2-2\beta\Rp(\bar a\vartheta)\ge(|a|-\beta)^2$ with
+equality at $\vartheta=a/|a|$; for $a=0$ both sides equal $\beta^2$ for every $\vartheta$. Hence
+$F(\psi)=\min_{\vartheta}G(\psi,\vartheta)$ with $G(\psi,\vartheta):=\frac12\norm{A\psi-b\odot\vartheta}_2^2$,
+the minimum taken over $\vartheta\in\C^{KN}$ with unimodular entries and attained at
+$\vartheta=\sgn(A\psi)$.
+
+\step{(i)} Put $\vartheta_t:=\sgn(A\psi_t)$. $G(\cdot,\vartheta_t)$ is a convex quadratic with gradient
+$A^*(A\psi-b\odot\vartheta_t)=K\psi-A^*(b\odot\vartheta_t)$ (Lemma~\ref{lem:gram}), which vanishes exactly at
+$\psi_{t+1}$. Therefore
+$F(\psi_{t+1})\le G(\psi_{t+1},\vartheta_t)\le G(\psi_t,\vartheta_t)=F(\psi_t)$.
+
+\step{(ii)} $\opnorm{A^*}=\sqrt K$ and $\norm{b\odot\vartheta}_2=\norm{b}_2$, so
+$\norm{\GS(\psi)}_2\le\frac1K\sqrt K\norm{b}_2=\big(\frac1K\sum_rI_r\big)^{1/2}$.
+
+\step{(iii)} $\sum_rI_r=\norm{A\psi_{\mathrm{true}}}_2^2=K\norm{\psi_{\mathrm{true}}}_2^2$ by
+Lemma~\ref{lem:gram}; insert into (ii). Finally $b=|A\psi_{\mathrm{true}}|$ and $|a|\sgn(a)=a$ for every
+$a\in\C$ (also for $a=0$), so $b\odot\sgn(A\psi_{\mathrm{true}})=A\psi_{\mathrm{true}}$ and
+$\GS(\psi_{\mathrm{true}})=\frac1KA^*A\psi_{\mathrm{true}}=\psi_{\mathrm{true}}$.
+\end{proof}
+Monotonicity does not imply convergence to $\psi_{\mathrm{true}}$: $F$ is not convex, and the iteration can
+stagnate. This is what happens from the old spectral start at $K=4$ (Section~\ref{sec:impl-anchors}), and it
+is the reason for the preprocessing of Definition~\ref{def:spectral-opt}.
+
+\begin{corollary}[The new anchor is admissible]\label{cor:anchor-admissible}
+$\psi^0$ of Definition~\ref{def:gs} is a deterministic function of $g$ (given $A$, $\delta$, $v^{(0)}$ and
+$T$) and does not depend on $\Phi$. Hence Definition~2.1 is satisfied, and every result of Chapters~2
+and~3 and of this chapter holds for it, in particular Remark~4.1 and the a~priori bound
+$B_\star=\frac{\rho}{\rho-L_S}\norm{\psi^0}_2$. For exact data and $T\ge1$,
+$\norm{\psi^0}_2\le\norm{\psi_{\mathrm{true}}}_2\le C_{\mathrm{in}}$, so the choice
+$C_{\mathrm{out}}>\frac{\rho}{\rho-L_S}C_{\mathrm{in}}$ of Remark~5.3 still makes the clipping inactive.
+\end{corollary}
+\begin{proof}
+Every step of Definitions~\ref{def:spectral-opt} and~\ref{def:gs} uses only $g$, $A$, $\delta$, $v^{(0)}$ and
+$T$. $Q$ preserves the norm, and Proposition~\ref{prop:gs}(iii) gives the bound.
+\end{proof}
+
+\begin{lemma}[Non-triviality, uniformly in the dictionary]\label{lem:nontrivial}
+For every $\Phi\in\UN$, $\norm{\Phi^*\psi^0}_\infty\ge\norm{\psi^0}_2/\sqrt N$. Hence with the soft threshold
+the layer output is non-zero for every dictionary whenever $\nu<\norm{\psi^0}_2/\sqrt N$
+(Proposition~5.2); with smooth shrinkage it is non-zero whenever $\psi^0\ne0$
+(Proposition~\ref{prop:smooth-nontrivial}).
+\end{lemma}
+\begin{proof}
+$\norm{\psi^0}_2=\norm{\Phi^*\psi^0}_2\le\sqrt N\norm{\Phi^*\psi^0}_\infty$. Proposition~5.2 states
+$\zstar=0$ iff $\lambda\ge\rho\norm{z^0}_\infty$, i.e.\ iff $\nu\ge\norm{\Phi^*\psi^0}_\infty$.
+\end{proof}
+In the experiments $\min_j\norm{\psi^0_j}_2/\sqrt N\ge0.29$, far above the values
+$\nu\le0.1$ used.
+
+% ---------------------------------------------------------------------
+\section{An error budget for the layer}\label{sec:budget}
+
+The training loss measures the distance of the output to the target. The next theorem bounds this distance
+a~priori, for every dictionary, by three quantities with a clear meaning. It holds for the soft threshold
+and for the smooth shrinkage.
+
+\begin{theorem}[Error budget]\label{thm:budget}
+Assume (A1)--(A4), let the threshold be $\Sk$ or $\Ssm$, $\Phi\in\UN$, and let $\psi_{\mathrm{t}}\in\C^N$ be
+any reference wave with code $z_{\mathrm t}:=\Phi^*\psi_{\mathrm t}$. Then
+\begin{equation}\label{eq:budget}
+\begin{aligned}
+\norm{\psi^\star(\Phi)-\psi_{\mathrm t}}_2\le{}&
+\frac{\rho}{\rho-L_S}\norm{\psi^0-\psi_{\mathrm t}}_2
++\frac{1}{\rho-L_S}\norm{\nabla D(\psi_{\mathrm t})}_2\\
+&+\frac{\lambda}{\rho-L_S}\,b_\kappa(z_{\mathrm t}),
+\end{aligned}
+\end{equation}
+where $b_\kappa(z):=\big(\sum_{i=1}^N\min\{1,|z_i|^2/\kappa^2\}\big)^{1/2}\le\sqrt N$.
+\end{theorem}
+\begin{proof}
+\step{Contraction} Write $K:=K(\cdot,\Phi)$, a $c$-contraction with fixed point $\psi^\star$
+(Lemma~3.5(iv), Corollary~\ref{cor:smooth-layer}). Then
+\begin{align*}
+\norm{\psi^\star-\psi_{\mathrm t}}_2&\le\norm{K(\psi^\star)-K(\psi_{\mathrm t})}_2+\norm{K(\psi_{\mathrm t})-\psi_{\mathrm t}}_2\\
+&\le c\norm{\psi^\star-\psi_{\mathrm t}}_2+\norm{K(\psi_{\mathrm t})-\psi_{\mathrm t}}_2,
+\end{align*}
+hence $\norm{\psi^\star-\psi_{\mathrm t}}_2\le\norm{K(\psi_{\mathrm t})-\psi_{\mathrm t}}_2/(1-c)$.
+
+\step{The argument of the threshold} Since $1/(1+\tau\rho)=1-\mu$, Definition~3.3 gives
+$u(\psi_{\mathrm t})=\psi_{\mathrm t}+\mu(\psi^0-\psi_{\mathrm t})-\frac{\tau}{1+\tau\rho}\nabla D(\psi_{\mathrm t})$.
+
+\step{Splitting} Let $S$ denote the threshold. By Lemma~3.5(ii),
+$K(\psi_{\mathrm t})-\psi_{\mathrm t}=\Phi\big[S(\Phi^*u(\psi_{\mathrm t}))-S(z_{\mathrm t})\big]+\Phi\big[S(z_{\mathrm t})-z_{\mathrm t}\big]$.
+$S$ is 1-Lipschitz and $\Phi$ is unitary, so the first term has norm at most
+$\norm{u(\psi_{\mathrm t})-\psi_{\mathrm t}}_2\le\mu\norm{\psi^0-\psi_{\mathrm t}}_2+\frac{\tau}{1+\tau\rho}\norm{\nabla D(\psi_{\mathrm t})}_2$.
+For the second, $|S(w)-w|\le\min\{\kappa,|w|\}$ for both thresholds: for $\Sk$ this is $|w|$ if
+$|w|\le\kappa$ and $\kappa$ otherwise; for $\Ssm$ it is $\kappa|w|/\sqrt{|w|^2+\kappa^2}$, which is at most
+$\kappa$ and at most $|w|$. Hence $\norm{S(z_{\mathrm t})-z_{\mathrm t}}_2\le\kappa\,b_\kappa(z_{\mathrm t})$.
+
+\step{Constants} By (2.29), $1-c=\tau(\rho-L_S)/(1+\tau\rho)$. Hence $\mu/(1-c)=\rho/(\rho-L_S)$,
+$\frac{\tau}{1+\tau\rho}/(1-c)=1/(\rho-L_S)$ and $\kappa/(1-c)=\lambda/(\rho-L_S)$.
+\end{proof}
+
+\begin{corollary}[Exact data]\label{cor:budget-exact}
+If the data are exact, $g=\varphi_\delta(A\psi_{\mathrm{true}})$, and $\rho=(1+\xi)L_S$, $\lambda=\nu\rho$, then
+for every $\Phi\in\UN$
+\begin{align*}
+\norm{\psi^\star(\Phi)-\psi_{\mathrm{true}}}_2&\le\frac{1+\xi}{\xi}\Big(\norm{\psi^0-\psi_{\mathrm{true}}}_2
++\nu\,b_\kappa(\Phi^*\psi_{\mathrm{true}})\Big)\\
+&\le\frac{1+\xi}{\xi}\Big(\norm{\psi^0-\psi_{\mathrm{true}}}_2+\nu\sqrt N\Big).
+\end{align*}
+\end{corollary}
+\begin{proof}
+$D\ge0$ and $D(\psi_{\mathrm{true}})=0$, so $\psi_{\mathrm{true}}$ minimises the differentiable function $D$ and
+$\nabla D(\psi_{\mathrm{true}})=0$. Insert $\rho/(\rho-L_S)=(1+\xi)/\xi$ and $\lambda/(\rho-L_S)=\nu(1+\xi)/\xi$
+into \eqref{eq:budget} with $\psi_{\mathrm t}=\psi_{\mathrm{true}}$.
+\end{proof}
+
+\begin{remark}[Reading the budget]\label{rem:budget}
+\begin{enumerate}
+\item \emph{Anchor.} The first term does not depend on $\Phi$ and carries the factor $(1+\xi)/\xi>1$. No
+choice of the dictionary can compensate a poor anchor; this is why the anchor of
+Section~\ref{sec:anchor-gs} was introduced.
+\item \emph{Noise.} The second term vanishes for exact data and is otherwise the size of the data-term gradient
+at the true wave, damped by $1/(\rho-L_S)$.
+\item \emph{Shrinkage and dictionary.} The third term is the only one that depends on $\Phi$. It is
+proportional to $\nu$ and to $b_\kappa(\Phi^*\psi_{\mathrm{true}})$, which counts the coefficients of
+$\psi_{\mathrm{true}}$ in the dictionary that exceed $\kappa$ and adds the relative energy of the smaller ones.
+A dictionary in which $\psi_{\mathrm{true}}$ is compressible makes it small; this is the mechanism by
+which training $\Phi$ can improve the output. For waves without such a dictionary it stays at its maximum
+$\nu\sqrt N$.
+\end{enumerate}
+In Section~\ref{sec:impl-bias} the bound \eqref{eq:budget} is compared with the measured error; it is never
+violated and overestimates by a factor of $2.4\text{--}2.9$.
+\end{remark}
+
+% ---------------------------------------------------------------------
+\section{The backward pass}\label{sec:impl-backward}
+
+We use the matrix-free variant of Section~3.7. All quantities are evaluated at the computed fixed point
+$\hat\psi$ of a sample; Section~\ref{sec:impl-inexact} discusses the difference to $\psi^\star$. Let
+$a:=A\hat\psi$, $t:=\sqrt{|a|^2+\delta^2}$, $m^{\mathrm{tan}}:=1-(g+\delta)/t$ (componentwise),
+$u^\star:=\Phi^*u(\hat\psi)$ and $\zstar:=\Ssm(u^\star)=\Phi^*K(\hat\psi,\Phi)$.
+
+\begin{lemma}[Vector--Jacobian products]\label{lem:vjp}
+For $y\in\C^N$,
+\begin{gather*}
+J_z^\top y=\frac1{1+\tau\rho}\big(I-\tau\nabla^2D(\hat\psi)\big)\,\Phi\widetilde P\Phi^*y,\\
+\nabla^2D(\hat\psi)h=\frac1{KN}A^*\Big(m^{\mathrm{tan}}\odot Ah+\frac{g+\delta}{t^3}\odot a\odot\Rp\big(\bar a\odot Ah\big)\Big),
+\end{gather*}
+and $J_\Phi^\top y=\Phi\,\skw(X)\,\Phi^*$ with $X:=y'\zstar{}^*-(\widetilde Py')u^{\star*}$, $y':=\Phi^*y$.
+In the right-multiplication chart of Remark~3.11 the direction is $S:=\Phi^*(J_\Phi^\top y)\Phi=\skw(X)$,
+and $\norm{J_\Phi^\top y}_F=\norm{S}_F$.
+\end{lemma}
+\begin{proof}
+$J_z=\frac1{1+\tau\rho}\Phi\widetilde P\Phi^*(I-\tau\nabla^2D)$ by (3.14) and Lemma~\ref{lem:smooth-jacobian};
+both factors are symmetric, so the transpose reverses their order. The Hessian is the block formula of the
+proof of Lemma~3.15. The formula for $J_\Phi^\top$ is Lemma~3.17(i), whose proof uses only that the Jacobian
+of the threshold is symmetric. Conjugation with a unitary matrix preserves the Frobenius norm.
+\end{proof}
+One application of $J_z^\top$ costs two products with $\Phi$ or $\Phi^*$ and one application each of $A$ and
+$A^*$, i.e.\ $O(N^2+KN\log N)$, about one Picard iteration.
+
+\begin{lemma}[Jacobian bound for the smooth shrinkage]\label{lem:smooth-Mbar}
+Let $p^{\mathrm{tan}}_i:=p^{\mathrm{tan}}(u^\star_i)$ and $p^{\mathrm{rad}}_i:=p^{\mathrm{rad}}(u^\star_i)$
+(Lemma~\ref{lem:smooth-jacobian}), and
+\[
+\bar M_\Phi^2:=\max_{i}\max\Big\{\sum_{j}|u^\star_j|^2\big(p^{\mathrm{tan}}_j-p^{\mathrm{rad}}_i\big)^2,\
+\sum_{j}|u^\star_j|^2\big(p^{\mathrm{tan}}_j-p^{\mathrm{tan}}_i\big)^2\Big\}.
+\]
+Then $\norm{J_\Phi^\top y}_F\le\bar M_\Phi\norm{y}_2$ for all $y$, i.e.\ $M_\Phi\le\bar M_\Phi$. With
+$A_k:=\sum_j|u^\star_j|^2(p^{\mathrm{tan}}_j)^k$, each sum equals $A_2-2qA_1+q^2A_0$ with
+$q=p^{\mathrm{rad}}_i$ or $q=p^{\mathrm{tan}}_i$, so $\bar M_\Phi$ costs $O(N)$.
+\end{lemma}
+\begin{proof}
+$\zstar_j=p^{\mathrm{tan}}_ju^\star_j$ by \eqref{eq:smooth-shrinkage}. Write
+$y'_i=\hat u^\star_i(\alpha_i+i\beta_i)$ with $\alpha_i,\beta_i\in\R$ (with $\hat u^\star_i:=1$ if $u^\star_i=0$).
+By Lemma~\ref{lem:smooth-jacobian}, $(\widetilde Py')_i=\hat u^\star_i(p^{\mathrm{rad}}_i\alpha_i+ip^{\mathrm{tan}}_i\beta_i)$;
+for $u^\star_i=0$ both sides vanish since $p^{\mathrm{rad}}_i=p^{\mathrm{tan}}_i=0$. Hence
+\[
+X_{ij}=y'_i\overline{\zstar_j}-(\widetilde Py')_i\overline{u^\star_j}
+=\hat u^\star_i\,\overline{u^\star_j}\Big[(p^{\mathrm{tan}}_j-p^{\mathrm{rad}}_i)\alpha_i+i\,(p^{\mathrm{tan}}_j-p^{\mathrm{tan}}_i)\beta_i\Big].
+\]
+$\skw$ is the orthogonal projection onto $\uN$ with respect to $\ipF{\cdot}{\cdot}$ (the Hermitian and the
+skew-Hermitian parts are orthogonal), so $\norm{\skw X}_F\le\norm{X}_F$. Using $|\hat u^\star_i|=1$ and
+$|x+iy|^2=x^2+y^2$ for real $x,y$,
+\begin{align*}
+\norm{X}_F^2&=\sum_i\Big[\alpha_i^2\sum_j|u^\star_j|^2(p^{\mathrm{tan}}_j-p^{\mathrm{rad}}_i)^2
++\beta_i^2\sum_j|u^\star_j|^2(p^{\mathrm{tan}}_j-p^{\mathrm{tan}}_i)^2\Big]\\
+&\le\bar M_\Phi^2\sum_i(\alpha_i^2+\beta_i^2)=\bar M_\Phi^2\norm{y}_2^2,
+\end{align*}
+since $\norm{y'}_2=\norm{y}_2$. Lemma~\ref{lem:vjp} gives $\norm{J_\Phi^\top y}_F=\norm{\skw X}_F$.
+\end{proof}
+With this $\bar M_\Phi$ and $c_{\mathrm{loc}}$ of Lemma~3.15 (valid by Lemma~\ref{lem:smooth-jacobian}),
+Theorem~3.4 gives the certificate $\epshat_n=\bar M_\Phi\frac{c_{\mathrm{loc}}}{1-c_{\mathrm{loc}}}\norm{r_n}_2$
+for one sample.
+
+\begin{lemma}[Batches]\label{lem:batch}
+Let $\Lcal=\frac1m\sum_{j=1}^m\Lcal_j$, let $\widehat g_{n,j}$ and $\epshat_{n,j}$ be the direction and the
+certificate of order $n$ of sample $j$, and $\widehat g_n:=\frac1m\sum_j\widehat g_{n,j}$,
+$\epshat_n:=\frac1m\sum_j\epshat_{n,j}$. Then $\norm{\widehat g_n-\nabla_\Phi\Lcal}_F\le\epshat_n$. Moreover, with
+$S_j:=\skw(X_j)$ as in Lemma~\ref{lem:vjp},
+\begin{gather*}
+\norm{\widehat g_n}_F^2=\frac1{m^2}\sum_{j,k=1}^m\ipF{S_j}{S_k},\\
+\ipF{S_j}{S_k}=\tfrac12\Big(\Rp\tr(X_j^*X_k)-\Rp\tr(X_jX_k)\Big),
+\end{gather*}
+and every trace is a sum of four products of two inner products of vectors in $\C^N$, so
+$\norm{\widehat g_n}_F$ costs $O(m^2N)$ without forming an $N\times N$ matrix.
+\end{lemma}
+\begin{proof}
+The first claim follows from Theorem~3.4 for each $j$ and the triangle inequality applied to
+\[
+\widehat g_n-\nabla_\Phi\Lcal=\tfrac1m\textstyle\sum_j(\widehat g_{n,j}-\nabla_\Phi\Lcal_j).
+\]
+The norm of $\widehat g_n=\Phi(\frac1m\sum_jS_j)\Phi^*$ equals $\norm{\frac1m\sum_jS_j}_F$; expand the square.
+For the inner product,
+$(X_j-X_j^*)^*(X_k-X_k^*)=X_j^*X_k-X_j^*X_k^*-X_jX_k+X_jX_k^*$, and $\Rp\tr(X_j^*X_k^*)=\Rp\tr(X_kX_j)=\Rp\tr(X_jX_k)$
+and $\Rp\tr(X_jX_k^*)=\Rp\tr(X_j^*X_k)$, because $\tr(Z^*)=\overline{\tr Z}$ and $\tr(ZW)=\tr(WZ)$; multiply by
+$\frac14$. Finally $X_j=a_jb_j^*+c_jd_j^*$ with $a_j=y'_j$, $b_j=\zstar_j$, $c_j=-\widetilde P_jy'_j$,
+$d_j=u^\star_j$, and $\tr\big((ab^*)^*(ef^*)\big)=(a^*e)(f^*b)$, $\tr\big((ab^*)(ef^*)\big)=(b^*e)(f^*a)$.
+\end{proof}
+Theorem~3.4(iii) states the $O(N)$ cost of $\norm{\widehat g_n}_F$ for one sample. For a batch, the norm of the
+average needs the cross terms of Lemma~\ref{lem:batch}. The implementation used for the experiments forms
+$S=\frac1m\sum_jS_j$ explicitly at every order, at cost $O(mN^2)$; the formula of Lemma~\ref{lem:batch} is
+cheaper whenever $m<N$.
+
+% ---------------------------------------------------------------------
+\section{Inexact forward solves and loss error bars}\label{sec:impl-inexact}
+
+Each forward solve is a Picard iteration started from the anchor or, inside the line search, from the
+previous fixed point, and stopped by the rule of Theorem~2.1(iii) with the tolerance
+$\varepsilon=\varepsilon_f\norm{\psi^0_j}_2$. It returns $\hat\psi_j$ and the a~posteriori bound
+$e_j:=\frac{c}{1-c}\norm{\psi^{(i+1)}_j-\psi^{(i)}_j}_2\ge\norm{\hat\psi_j-\psi^\star_j}_2$, with $e_j\le\varepsilon$.
+
+\begin{lemma}[Error bar of a loss value]\label{lem:loss-bar}
+Let $\ell_j(\psi)=\frac12\norm{\psi-\psi_j}_2^2$, $\norm{\hat\psi_j-\psi^\star_j}_2\le e_j$ and
+$\varepsilon_{L,j}:=e_j\big(\norm{\hat\psi_j-\psi_j}_2+\frac12e_j\big)$. Then
+$|\ell_j(\hat\psi_j)-\ell_j(\psi^\star_j)|\le\varepsilon_{L,j}$, and for the averaged loss
+$|\widetilde\Lcal-\Lcal|\le\varepsilon_L:=\frac1m\sum_j\varepsilon_{L,j}$, where $\widetilde\Lcal$ is the loss
+of the computed fixed points. Both bounds are computable.
+\end{lemma}
+\begin{proof}
+With $\Delta:=\psi^\star_j-\hat\psi_j$,
+$\ell_j(\psi^\star_j)-\ell_j(\hat\psi_j)=\Rp\ip{\Delta}{\hat\psi_j-\psi_j}+\frac12\norm{\Delta}_2^2$; apply
+Cauchy--Schwarz and $\norm{\Delta}_2\le e_j$. Average over $j$.
+\end{proof}
+
+\begin{proposition}[Computable Armijo test]\label{prop:armijo-bars}
+Let $\Phi_\alpha:=\Phi\,\mathrm{Cay}(-\alpha S)$. If
+\begin{equation}\label{eq:armijo-bars}
+\widetilde\Lcal(\Phi_\alpha)\le\widetilde\Lcal(\Phi)-\sigma\alpha\norm{S}_F^2-\varepsilon_L(\Phi)-\varepsilon_L(\Phi_\alpha),
+\end{equation}
+then $\Lcal(\Phi_\alpha)\le\Lcal(\Phi)-\sigma\alpha\norm{S}_F^2$. If the forward solves satisfy
+$e_j\le\varepsilon$ and $\norm{\hat\psi_j-\psi_j}_2\le C_{\mathrm{in}}+C_{\mathrm{out}}$, then
+$\varepsilon_L(\Phi)+\varepsilon_L(\Phi_\alpha)\le2L_0\varepsilon$ with $L_0:=C_{\mathrm{in}}+C_{\mathrm{out}}+\frac12\varepsilon$, and the
+passability statement of Theorem~3.9(ii) holds for \eqref{eq:armijo-bars}.
+\end{proposition}
+\begin{proof}
+By Lemma~\ref{lem:loss-bar}, $\Lcal(\Phi_\alpha)\le\widetilde\Lcal(\Phi_\alpha)+\varepsilon_L(\Phi_\alpha)$ and
+$\widetilde\Lcal(\Phi)\le\Lcal(\Phi)+\varepsilon_L(\Phi)$; combine with \eqref{eq:armijo-bars}. The bound by
+$2L_0\varepsilon$ follows from the definition of $\varepsilon_{L,j}$. The test \eqref{eq:armijo-bars} is therefore
+implied by (A$'$) of Theorem~3.9(ii) with this $L_0$, and the passability proof there applies unchanged.
+\end{proof}
+
+\begin{remark}[What is certified]\label{rem:what-certified}
+The quantities $c_{\mathrm{loc}}$, $\bar M_\Phi$, $r_n$ and $S$ are computed at $\hat\psi_j$ instead of
+$\psi^\star_j$. Lemma~3.15, Lemma~\ref{lem:smooth-Mbar} and Theorem~3.4 hold at every point, so $\epshat_n$
+certifies the distance of $\widehat g_n$ to $J_\Phi^\top(I-J_z^\top)^{-1}v$ \emph{with all Jacobians evaluated at
+$\hat\psi_j$}. This vector differs from $\nabla_\Phi\Lcal(\Phi)$ by $O(\varepsilon)$ (Lemma~3.4), and
+Theorem~3.9(i) accounts for it by the term $C\varepsilon$ in $\epshat^{\mathrm{tot}}_k=\epshat_k+C\varepsilon$.
+The implementation uses $\epshat_n$ alone. The constant $C$ is not computed, so the certificates are
+rigorous up to this $O(\varepsilon)$ term; with $\varepsilon_f=10^{-11}$ it is below the round-off of the
+other quantities in the experiments, but this is an observation, not a proof. The line search, by contrast,
+is fully rigorous by Proposition~\ref{prop:armijo-bars}.
+\end{remark}
+
+% ---------------------------------------------------------------------
+\section{The complete algorithm}\label{sec:impl-algorithm}
+
+\begin{algorithm}[Certified dictionary training]\label{alg:training}
+\textbf{Input:} training pairs $(\tilde g_j,\psi_j)_{j=1}^m$; weights $w_1,\dots,w_K$ satisfying (I2);
+$\delta,\xi,\nu>0$; $\bth\in(0,1)$, $\sigma\in\big(0,\frac{1-\bth}{(1+\bth)^2}\big)$, $s>0$,
+$\beta_{ls}\in(0,1)$, $j_{\max}$; $\varepsilon_f,\varepsilon_{\mathrm{tol}}>0$; $n_{\max}$; $T$;
+$\Phi^0\in\UN$.
+
+\textbf{Preprocessing} (for each $j$; independent of $\Phi$):
+\begin{enumerate}
+\item Normalise $\tilde g_j$ and $\psi_j$ as in (I3), and set $g_j:=\gamma(\tilde g_j)$.
+\item Compute $\psi^0_j$ by Definitions~\ref{def:spectral-opt} and~\ref{def:gs} with $T$ iterations, and set
+      $\psi_j\leftarrow Q(\psi_j)$.
+\end{enumerate}
+\textbf{Constants:} $\tau,\rho,\lambda,\mu,\kappa,c$ by Corollary~\ref{cor:constants}.
+
+\textbf{For} $k=0,1,2,\dots$:
+\begin{enumerate}
+\item \emph{Forward.} For each $j$, compute $\hat\psi_j\approx\psi^\star_j(\Phi^k)$ and $e_j$ as in
+      Section~\ref{sec:impl-inexact}; compute $\widetilde\Lcal(\Phi^k)$ and $\varepsilon_L(\Phi^k)$.
+\item \emph{Linearise.} For each $j$, compute $a,t,m^{\mathrm{tan}},u^\star,\zstar$, $p^{\mathrm{tan}}$,
+      $p^{\mathrm{rad}}$, $c_{\mathrm{loc},j}$ and $\bar M_{\Phi^k,j}$.
+\item \emph{Adaptive order.} Set $r_{0,j}:=v_j=\hat\psi_j-\psi_j$, $\widehat w_{0,j}:=r_{0,j}$. For $n=0,1,\dots,n_{\max}$:
+  if $n\ge1$, set $r_{n,j}:=J_z^\top r_{n-1,j}$ and $\widehat w_{n,j}:=\widehat w_{n-1,j}+r_{n,j}$ (Lemma~\ref{lem:vjp});
+  compute $S_n:=\frac1m\sum_j\skw(X_j)$ with $y=\widehat w_{n,j}$ and $\epshat_n$ (Lemma~\ref{lem:batch}).
+  \begin{itemize}
+  \item If $\norm{S_n}_F>\frac{1+\bth}{\bth}\epshat_n$: set $S:=S_n$, $n_k:=n$ and go to step~4.
+  \item If $\norm{S_n}_F+\epshat_n\le\varepsilon_{\mathrm{tol}}$: stop and return $\Phi^k$.
+  \end{itemize}
+  If $n_{\max}$ is reached, stop and report it.
+\item \emph{Line search.} For $i=0,1,\dots,j_{\max}$: $\alpha:=s\beta_{ls}^i$, $\Phi_\alpha:=\Phi^k\mathrm{Cay}(-\alpha S)$,
+      compute $\widetilde\Lcal(\Phi_\alpha)$, $\varepsilon_L(\Phi_\alpha)$ with warm-started forward solves; accept the first
+      $\alpha$ satisfying \eqref{eq:armijo-bars}. If none is accepted, stop and report it.
+\item \emph{Update.} $\Phi^{k+1}:=\Phi_\alpha$. Every $20$ iterations replace $\Phi^{k+1}$ by its polar factor
+      $\Pi(\Phi^{k+1})=UV^*$, where $\Phi^{k+1}=U\Sigma V^*$ is a singular value decomposition, and redo step~1.
+\end{enumerate}
+\end{algorithm}
+
+\begin{remark}[Relation to Algorithm~3.2]\label{rem:alg-relation}
+\begin{enumerate}
+\item Steps~1--5 are Algorithm~3.2 in the re-centred chart (Remark~3.11): $\Phi\,\mathrm{Cay}(-\alpha S)=\mathrm{Cay}(-\alpha\Phi S\Phi^*)\Phi$
+      because $\mathrm{Cay}(\Phi S\Phi^*)=\Phi\,\mathrm{Cay}(S)\Phi^*$, and $\Phi S\Phi^*=\widehat g_n$ with
+      $\norm{\widehat g_n}_F=\norm{S}_F$. The Armijo test is \eqref{eq:armijo-bars}, which implies the exact one
+      (Proposition~\ref{prop:armijo-bars}).
+\item The order cap $n_{\max}$ is a safeguard. By Corollary~3.4 step~3 ends after finitely many orders; in the
+      experiments the cap was never reached.
+\item The polar factor is the nearest unitary matrix in the Frobenius norm. For $\Phi\in\UN$ it is $\Phi$ itself,
+      so in exact arithmetic step~5 changes nothing; it only removes round-off.
+\item Warm starts change only the number of Picard iterations, since the fixed point is unique.
+\end{enumerate}
+\end{remark}
+
+\begin{algorithm}[Reconstruction with a trained dictionary]\label{alg:inference}
+Given data $\tilde g$ of a new sample and a trained $\Phi$: normalise with $s:=\norm{\tilde g}_\infty$,
+compute $g=\gamma(\tilde g/s)$ and $\psi^0$ as in Algorithm~\ref{alg:training}, solve
+$\psi^\star=K(\psi^\star,\Phi)$ by Picard iteration, and return $\sqrt s\,\psi^\star$. The output is
+determined up to the global phase fixed by $Q$ (Lemma~5.1).
+\end{algorithm}
+
+\begin{remark}[Cost and memory]\label{rem:cost}
+One Picard iteration and one Neumann order both cost $O(mN^2+mKN\log N)$; forming $S$ costs $O(mN^2)$ per
+order (or $O(m^2N)$ by Lemma~\ref{lem:batch}); the Cayley step costs $O(N^3)$ per trial step; the anchor costs
+$O(mKN\log N)$ per power or GS iteration. Besides $\Phi$, $S$ and the workspace of the Cayley solve (all
+$N\times N$), the backward pass stores the linearisation, $O(mKN)$ numbers, and the two work vectors $r_n$ and
+$\widehat w_n$. None of this depends on the Neumann order or on the number of Picard iterations, whereas
+backpropagation through the unrolled Picard iterations stores one computational graph per iteration
+(Section~3.7).
+\end{remark}
+
+\begin{table}[H]
+\centering\small
+\begin{tabular}{@{}p{0.2\textwidth}p{0.36\textwidth}p{0.36\textwidth}@{}}
+\toprule
+Parameter & Value & Role\\
+\midrule
+$\delta$ & $0.7$ & pseudo-Huber smoothing (Definition~1.4)\\
+$\xi$ & $1$ & $\rho=(1+\xi)L_S$ (Remark~5.2)\\
+$\nu$ & $0.01$ & $\lambda=\nu\rho$\\
+$\tau$ & $\tau^\star=2N$ & Remark~5.1\\
+$T$ & $50$ & GS iterations of the anchor\\
+power method & tolerance $10^{-12}$, $\le500$ iterations & Definition~\ref{def:spectral-opt}\\
+$\varepsilon_f$ & $10^{-11}$ (relative to $\norm{\psi^0}_2$) & forward tolerance\\
+$\bth$ & $\sqrt2-1$ & relative error tolerance\\
+$\sigma$, $s$, $\beta_{ls}$, $j_{\max}$ & $0.1$, $1$, $0.5$, $40$ & line search\\
+$n_{\max}$, $\varepsilon_{\mathrm{tol}}$ & $30$, $10^{-8}$ & adaptive order\\
+$\Phi^0$ & $I$ & initial dictionary\\
+\bottomrule
+\end{tabular}
+\caption{Parameters of Algorithm~\ref{alg:training} in all experiments. $\sigma=0.1$ satisfies
+$\sigma<(1-\bth)/(1+\bth)^2=0.293$.}
+\label{tab:impl-params}
+\end{table}
+
+% ---------------------------------------------------------------------
+\section{Numerical results}\label{sec:impl-numerics}
+
+\paragraph{Setup.} One-dimensional grids with $N\in\{256,1024\}$ nodes, $K\in\{4,8\}$ phase factors
+$w_{j,k}=\exp(i\pi\Delta f_j N f_k^2)$ with $f_k$ the discrete frequencies in cycles per sample,
+$f_k\in[-\frac12,\frac12)$, and $\Delta f_j$ equispaced in $[0,1]$, so (I1)--(I2) hold. The ground-truth waves have
+independent standard complex normal entries, and the data are exact, $\tilde g=|A\psi_{\mathrm{true}}|^2$. We use
+$32$ samples, the first $16$ for training and the last $16$ as test set. All computations are in double precision
+(complex128) on a CPU. The reconstruction error is the phase-aligned relative error
+\[
+e(\hat\psi,\psi):=\min_{\alpha\in\R}\frac{\norm{e^{i\alpha}\hat\psi-\psi}_2}{\norm{\psi}_2}
+=\frac{\big(\norm{\hat\psi}_2^2+\norm{\psi}_2^2-2|\ip{\hat\psi}{\psi}|\big)^{1/2}}{\norm{\psi}_2},
+\]
+averaged over the samples; $e(0,\psi)=1$. The formula follows from
+$\norm{e^{i\alpha}\hat\psi-\psi}_2^2=\norm{\hat\psi}_2^2+\norm{\psi}_2^2-2\Rp\big(e^{i\alpha}\ip{\hat\psi}{\psi}\big)$.
+
+These waves are \emph{not} of the form $\Phi_0z$ with sparse $z$ assumed in Section~1.3: their distribution is
+invariant under every unitary transformation, so no dictionary is better than another in expectation. The
+experiments therefore test the solver, the anchor, the certified training and the memory use, but not the
+dictionary model; by Remark~\ref{rem:budget}(3) the dictionary-dependent part of the error is at its maximum.
+
+\subsection{Verification of the implementation}\label{sec:impl-verification}
+\begin{itemize}
+\item The closed-form order-2 direction and the one computed by vector--Jacobian products on one retained layer
+      graph (recursive variant of Section~3.7) differ by $6.2\cdot10^{-17}$ relative to their norm.
+\item The exact implicit gradient (Neumann series until $\norm{r_n}_2\le10^{-14}\norm{r_0}_2$) and the gradient of
+      ordinary backpropagation through all Picard iterations have cosine similarity $1$ up to $|1-\cos|=4.4\cdot10^{-16}$
+      and norm ratio $1-1.2\cdot10^{-10}$ ($N=256$, $K=4$).
+\item Lemma~\ref{lem:smooth-Mbar}: in $32$ cases ($K\in\{4,8\}$, $\Phi=I$ and a random unitary $\Phi$, $8$ samples each),
+      power iteration on $J_\Phi^\top J_\Phi$ gave $M_\Phi/\bar M_\Phi=0.7071$ to four digits in every case
+(i.e.\ $1/\sqrt2$); for random
+      directions $\norm{J_\Phi^\top y}_F/(\bar M_\Phi\norm{y}_2)\le0.13$. Power iteration
+      approximates $M_\Phi$ from below, so this confirms the bound but not its sharpness.
+\item Lemma~3.10: $\norm{J_\Phi^\top(i\bar u)}_F/\norm{\bar u}_2\le4.7\cdot10^{-16}$ in all $32$ cases.
+      The non-degeneracy vectors of Theorem~3.2 satisfied $\norm{q}_2\ge4.0\cdot10^{-4}$ and
+      $\norm{\tilde q}_2\ge6.5\cdot10^{-4}$ (Remark~3.8(i)); they are non-zero but small compared with
+      $\bar M_\Phi\approx2.2$.
+\item Remark~\ref{rem:smooth-tau}: with smooth shrinkage, $\tau=\tau^\star/2$ and $\tau^\star/4$ change $\psi^\star$ by
+      $3.8\cdot10^{-5}\text{--}4.1\cdot10^{-5}$ and $8.3\cdot10^{-5}\text{--}9.0\cdot10^{-5}$ relative to $\tau^\star$; with the soft threshold by
+      $4.8\cdot10^{-13}$ and $1.0\cdot10^{-12}$.
+\item Proposition~\ref{prop:gs}: over $50$ GS iterations the misfit $F$ never increased (largest change of the
+      batch mean between consecutive iterations $-1.4\cdot10^{-5}$ for $K=4$), and
+      $\max_t\norm{\psi_t}_2/(\frac1K\sum_rI_r)^{1/2}=1-3.5\cdot10^{-11}$.
+\end{itemize}
+
+\subsection{The anchor}\label{sec:impl-anchors}
+\begin{table}[H]
+\centering\small
+\setlength{\tabcolsep}{4pt}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{@{}lcccccccc@{}}
+\toprule
+& \multicolumn{4}{c}{$N=256$} & \multicolumn{4}{c}{$N=1024$}\\
+\cmidrule(lr){2-5}\cmidrule(lr){6-9}
+& \multicolumn{2}{c}{$K=4$} & \multicolumn{2}{c}{$K=8$} & \multicolumn{2}{c}{$K=4$} & \multicolumn{2}{c}{$K=8$}\\
+anchor & $\psi^0$ & $\psi^\star$ & $\psi^0$ & $\psi^\star$ & $\psi^0$ & $\psi^\star$ & $\psi^0$ & $\psi^\star$\\
+\midrule
+spectral estimate, Section~4.1 & 1.095 & 1.014 & 0.766 & 0.703 & 1.252 & 1.157 & 0.841 & 0.774 \\
+preprocessed, Definition~\ref{def:spectral-opt} & 0.649 & 0.605 & 0.505 & 0.461 & 0.638 & 0.598 & 0.441 & 0.411 \\
+$1000$ GS iterations from Section~4.1 & 0.102 & 0.122 & 0.000 & 0.024 & 0.492 & 0.501 & 0.000 & 0.027 \\
+$50$ GS iterations from preprocessed & 0.007 & 0.025 & 0.000 & 0.024 & 0.006 & 0.026 & 0.000 & 0.027 \\
+$200$ GS iterations from preprocessed & 0.000 & 0.023 & 0.000 & 0.024 & 0.000 & 0.026 & 0.000 & 0.027 \\
+\bottomrule
+\end{tabular}}
+\caption{Mean relative error $e$ of the anchor $\psi^0$ and of the layer output $\psi^\star$ for $\Phi=I$,
+$\nu=0.01$, smooth shrinkage, $32$ samples. With $50$ GS iterations from the preprocessed estimate, every
+sample has $e(\psi^0)<2\cdot10^{-2}$ and $e(\psi^\star)<10^{-1}$.}
+\label{tab:impl-anchor}
+\end{table}
+
+For $K=4$ the spectral estimate of Section~4.1 is worse than $\psi=0$, and for both $K$ it gets worse with $N$. The preprocessing of
+Definition~\ref{def:spectral-opt} halves the error, and $50$ GS iterations from it reach an error below
+$2\cdot10^{-2}$ for every sample (mean below $10^{-2}$), at $K=4$ and $K=8$ and both $N$. GS from the old start needs $1000$ iterations and
+still fails for half of the samples at $N=1024$, $K=4$, which is the stagnation discussed after
+Proposition~\ref{prop:gs}. For $32$ samples at $N=256$, the preprocessed spectral estimate took
+$0.55$\,s and the $50$ GS iterations $0.10$\,s, against $0.44$\,s for the old
+spectral estimate; the power method dominates.
+
+\subsection{Shrinkage bias and the error budget}\label{sec:impl-bias}
+\begin{table}[H]
+\centering\small
+\setlength{\tabcolsep}{4pt}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{@{}lcccccccc@{}}
+\toprule
+& \multicolumn{4}{c}{$N=256$} & \multicolumn{4}{c}{$N=1024$}\\
+\cmidrule(lr){2-5}\cmidrule(lr){6-9}
+& \multicolumn{2}{c}{$K=4$} & \multicolumn{2}{c}{$K=8$} & \multicolumn{2}{c}{$K=4$} & \multicolumn{2}{c}{$K=8$}\\
+$\nu$ & smooth & soft & smooth & soft & smooth & soft & smooth & soft\\
+\midrule
+$0.1$ & 0.2234 & 0.2372 & 0.2333 & 0.2485 & 0.2428 & 0.2594 & 0.2542 & 0.2726 \\
+$0.03$ & 0.0701 & 0.0709 & 0.0730 & 0.0739 & 0.0766 & 0.0775 & 0.0803 & 0.0813 \\
+$0.01$ & 0.0246 & 0.0246 & 0.0244 & 0.0245 & 0.0263 & 0.0263 & 0.0269 & 0.0269 \\
+$0.003$ & 0.0102 & 0.0102 & 0.0073 & 0.0073 & 0.0098 & 0.0098 & 0.0081 & 0.0081 \\
+$0.001$ & 0.0075 & 0.0075 & 0.0025 & 0.0025 & 0.0066 & 0.0066 & 0.0027 & 0.0027 \\
+\bottomrule
+\end{tabular}}
+\caption{Mean relative error $e(\psi^\star)$ of the layer output for $\Phi=I$ and the anchor of
+Definition~\ref{def:gs} ($T=50$), for smooth shrinkage and the soft threshold. The anchor errors are those of
+Table~\ref{tab:impl-anchor}.}
+\label{tab:impl-bias}
+\end{table}
+
+\begin{table}[H]
+\centering\small
+\begin{tabular}{@{}cccccc@{}}
+\toprule
+$K$ & $\nu$ & measured & bound \eqref{eq:budget} & third term & bound/measured\\
+\midrule
+$4$ & $0.1$ & 0.2236 & 0.5609 & 0.5401 & 2.51 \\
+$4$ & $0.01$ & 0.0263 & 0.0754 & 0.0546 & 2.86 \\
+$4$ & $0.001$ & 0.0107 & 0.0263 & 0.0055 & 2.45 \\
+$8$ & $0.1$ & 0.2333 & 0.5631 & 0.5624 & 2.41 \\
+$8$ & $0.01$ & 0.0244 & 0.0576 & 0.0569 & 2.36 \\
+$8$ & $0.001$ & 0.0025 & 0.0064 & 0.0057 & 2.57 \\
+\bottomrule
+\end{tabular}
+\caption{Theorem~\ref{thm:budget} with $\psi_{\mathrm t}=\psi_{\mathrm{true}}$, $\Phi=I$, $N=256$, $32$ samples,
+smooth shrinkage. All columns are relative to $\norm{\psi_{\mathrm{true}}}_2$ and averaged; ``measured'' is
+$\norm{\psi^\star-\psi_{\mathrm{true}}}_2$ without phase alignment, since anchor and target are phase-normalised.
+The bound held for every sample; the second term vanishes because the data are exact.}
+\label{tab:impl-budget}
+\end{table}
+
+With the new anchor the error of the output is dominated by the third term of Corollary~\ref{cor:budget-exact}.
+It is proportional to $\nu$, about $2.6\nu$, and almost the same for the soft threshold and the
+smooth shrinkage. The layer makes the nearly exact anchor slightly worse; on exact, unstructured data it cannot
+do better than its anchor, in line with Remark~\ref{rem:budget}. For the Gaussian waves,
+$b_\kappa(\psi_{\mathrm{true}})/\sqrt N\ge0.99$: nearly every coefficient exceeds $\kappa$.
+
+\subsection{Certified training}\label{sec:impl-training}
+\begin{table}[H]
+\centering\small
+\setlength{\tabcolsep}{4pt}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{@{}cccccc c@{}}
+\toprule
+$N$ & $K$ & training error & test error & $\norm{\nabla_\Phi\Lcal}_F$ & order (mean) & $\epshat/\text{error}$\\
+\midrule
+$256$ & $4$ & 0.0243$\to$0.0241 & 0.0248$\to$0.0248 & $2.5\cdot10^{-3}\to1.8\cdot10^{-3}$ & 4 (4.00) & 269 \\
+$256$ & $8$ & 0.0240$\to$0.0239 & 0.0248$\to$0.0248 & $1.4\cdot10^{-3}\to8.8\cdot10^{-4}$ & 4--5 (4.28) & 263 \\
+$1024$ & $4$ & 0.0267$\to$0.0262 & 0.0259$\to$0.0259 & $9.5\cdot10^{-3}\to6.3\cdot10^{-3}$ & 4--5 (4.32) & 392 \\
+$1024$ & $8$ & 0.0274$\to$0.0272 & 0.0264$\to$0.0264 & $7.0\cdot10^{-3}\to7.0\cdot10^{-3}$ & 4--5 (4.12) & 314 \\
+\bottomrule
+\end{tabular}}
+\caption{Algorithm~\ref{alg:training}, $60$ iterations, $\Phi^0=I$, $16$ training and $16$ test samples.
+Errors are $e$ before and after training; $\norm{\nabla_\Phi\Lcal}_F$ is the true gradient (Neumann series to
+$10^{-14}$) at the first and the last iterate; the last column is the median over the iterations of the
+certificate divided by the true error of the chosen direction.}
+\label{tab:impl-train}
+\end{table}
+
+Every one of the $60$ steps passed the test of Algorithm~3.2 at order $4$ or $5$, in all four runs. The line
+search accepted the first trial step $\alpha=1$ in every iteration for $N=256$, and needed at most one
+backtracking step for $N=1024$ (on average $0.52$ for $K=4$ and $0.70$ for $K=8$). Thanks to the warm start,
+the forward solves inside the line search needed between $1$ and $16$ Picard iterations. The training loss decreased in every run, by $0.85$--$2.7\,\%$
+over $60$ iterations; the norm of the true gradient is not monotone along the iterations (Armijo descent decreases
+the loss, not the gradient) and ended lower in three of the four runs. The test error did not change; for these
+data no dictionary can generalise (see the setup). The certificate was a valid upper bound in every iteration and overestimated the true direction
+error by a median factor of $263\text{--}392$. With the true error in place of the certificate, order
+$0$ or $1$ would have passed the test in every iteration (the relative error of order $1$ is below
+$\bth/(1+2\bth)$ in all $240$ iterations, which suffices by the proof of Theorem~3.4(ii)); the overestimate
+therefore costs three to four Neumann orders (mean $3.4$), i.e.\ about three to four Picard iterations per
+training step. After training,
+$\norm{\Phi^*\Phi-I}_F\le7.2\cdot10^{-14}$.
+
+\begin{table}[H]
+\centering\small
+\setlength{\tabcolsep}{4pt}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{@{}cccccccc@{}}
+\toprule
+& & \multicolumn{2}{c}{order 0 (JFB)} & \multicolumn{2}{c}{order 1} & \multicolumn{2}{c}{order 2}\\
+\cmidrule(lr){3-4}\cmidrule(lr){5-6}\cmidrule(lr){7-8}
+$N$ & $K$ & cos (min) & rel.\ error & cos (min) & rel.\ error & cos (min) & rel.\ error\\
+\midrule
+$256$ & $4$ & 0.9597 (0.9384) & $3.2\cdot10^{-1}$ & 0.9989 (0.9986) & $6.9\cdot10^{-2}$ & 0.9999 (0.9999) & $1.6\cdot10^{-2}$ \\
+$256$ & $8$ & 0.9266 (0.7696) & $3.7\cdot10^{-1}$ & 0.9974 (0.9942) & $8.0\cdot10^{-2}$ & 0.9999 (0.9997) & $1.8\cdot10^{-2}$ \\
+$1024$ & $4$ & 0.9666 (0.9197) & $2.5\cdot10^{-1}$ & 0.9988 (0.9977) & $5.0\cdot10^{-2}$ & 0.9999 (0.9999) & $1.1\cdot10^{-2}$ \\
+$1024$ & $8$ & 0.9599 (0.9042) & $2.7\cdot10^{-1}$ & 0.9984 (0.9967) & $5.7\cdot10^{-2}$ & 0.9999 (0.9998) & $1.3\cdot10^{-2}$ \\
+\bottomrule
+\end{tabular}}
+\caption{Accuracy of the directions of fixed Neumann order along the training runs of
+Table~\ref{tab:impl-train}: cosine similarity with the exact gradient (mean and minimum over the $60$
+iterations) and mean relative error $\norm{\widehat g_n-\nabla_\Phi\Lcal}_F/\norm{\nabla_\Phi\Lcal}_F$.}
+\label{tab:impl-grad}
+\end{table}
+
+\subsection{Memory}\label{sec:impl-memory}
+\begin{table}[H]
+\centering\small
+\begin{tabular}{@{}rrrrrrr@{}}
+\toprule
+$N$ & $\Phi$ & Picard it. & unrolled & one layer & matrix-free & ratio\\
+\midrule
+$256$ & 1 & 16 & 16.4 & 1.0 & 1.1 & 15 \\
+$1024$ & 16 & 16 & 65.4 & 3.8 & 4.3 & 15 \\
+$2048$ & 64 & 16 & 130.9 & 7.6 & 8.5 & 15 \\
+$4096$ & 256 & 16 & 261.8 & 15.2 & 17.1 & 15 \\
+$8192$ & 1024 & 16 & 523.5 & 30.5 & 34.1 & 15 \\
+\bottomrule
+\end{tabular}
+\caption{Memory in MB of the backward pass for $16$ samples, $K=4$: the dense dictionary $\Phi$; the tensors
+stored by backpropagation through all Picard iterations; those stored by the recursive variant of
+Section~3.7 (one retained layer graph); and the linearisation plus the two work vectors of the matrix-free
+variant used in Algorithm~\ref{alg:training}. The first three columns of storage exclude $\Phi$, which every
+variant holds. ``Ratio'' is unrolled over matrix-free.}
+\label{tab:impl-memory}
+\end{table}
+
+The memory of the backward pass of Algorithm~\ref{alg:training} does not depend on the Neumann order. The saving
+against backpropagation through the unrolled Picard iteration is a factor of $15.3$ for every $N$, close to the
+number of Picard iterations, $16$, because the unrolled variant stores about one linearisation per
+iteration. With a smaller $\xi$ the contraction is weaker, the number of Picard iterations grows
+and so does the saving. From $N\approx2048$ on, the dense dictionary dominates the total memory.
+
+\subsection{Limitations}\label{sec:impl-limitations}
+\begin{enumerate}
+\item The data are exact and the waves unstructured. The experiments do not show that a trained dictionary improves
+      reconstructions; by Remark~\ref{rem:budget} this requires waves that are compressible in some dictionary, and
+      a test with noisy data, where the second term of \eqref{eq:budget} is non-zero, is still to be done.
+\item The certificates neglect the $O(\varepsilon_f)$ term of Remark~\ref{rem:what-certified}.
+\item The implementation is one-dimensional; two-dimensional images require the two-dimensional unitary DFT in
+      $A$, and nothing else changes.
+\item The anchor's preprocessing is optimal only for Gaussian measurements \cite{Luo2019optimal}; for the structured
+      operators here it is a heuristic that worked.
+\end{enumerate}

@@ -1,0 +1,30 @@
+{
+ "N": 4096,
+ "B_train": 16,
+ "B_test": 16,
+ "K": 4,
+ "c": 0.6257806374782664,
+ "rho": 0.0003631804977492818,
+ "L_S": 0.0001815902488746409,
+ "tau": 8192.0,
+ "kappa": 0.0748438725043467,
+ "iters": 0,
+ "init": {
+  "train_loss": 270.1006965062041,
+  "picard": 19,
+  "rel_spectral_train": 1.3487575069419848,
+  "rel_spectral_test": 1.3352811178286923,
+  "rel_train": 1.1269321367400205,
+  "rel_test": 1.1261026784916046,
+  "test_loss": 329.54509737703444
+ },
+ "memory": {
+  "unrolled_tape": 596377600,
+  "unrolled_iters": 19,
+  "one_layer_tape": 284426240,
+  "closed_form_state": 17891712,
+  "order_increment": 0,
+  "Phi": 268435456,
+  "time": 5.668203463000054
+ }
+}
