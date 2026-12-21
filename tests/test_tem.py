@@ -47,6 +47,32 @@ def test_anchor_settings_and_choose_n():
     assert choose_n(2048, 8, 32, True, 8 * GB) == 64
 
 
+def test_soft_threshold_workflow():
+    """TEMConfig(smooth=False) builds soft-threshold layers (training and test model), train() records the two
+    conditions of the soft-threshold theory, and a smooth run records neither."""
+    from exitwave.tem import shrinkage_label
+    logs = []
+    ex = TEMExperiment(TEMConfig(M=64, n=n, K=8, train_samples=3, iters=2, smooth=False), log=logs.append)
+    assert ex.m.hp.smooth is False and ex.model_for(3.0)[1].hp.smooth is False
+    ex.generate_training()
+    ex.fit()
+    assert len(ex.hist) >= 1 and all(h["kink_margin"] > 0 for h in ex.hist)          # strict complementarity
+    assert ex.hist[0]["active_changes"] is None and all(isinstance(h["active_changes"], int) for h in ex.hist[1:])
+    assert ex.summary["min_kink_margin"] == min(h["kink_margin"] for h in ex.hist)
+    assert any("soft threshold: closest code coefficient" in s for s in logs)
+    assert any("kink=" in s for s in logs)
+    res, waves, images = ex.test("gaussian", seed=5, pool=32)
+    assert res["err_trained"] < 0.06
+    rep = ex.report()
+    assert rep["hyper"]["smooth"] is False and rep["config"]["smooth"] is False
+    json.dumps(rep)
+    ex2 = TEMExperiment(TEMConfig(M=64, n=n, K=8, train_samples=2, iters=1), log=lambda s: None)
+    ex2.generate_training()
+    ex2.fit()
+    assert "kink_margin" not in ex2.hist[0] and "min_kink_margin" not in ex2.summary
+    assert shrinkage_label(True) == "smooth shrinkage" and shrinkage_label(False) == "soft threshold"
+
+
 def test_nu_must_be_positive():
     """Assumption (I4): nu > 0; the workflow refuses nu <= 0 and NaN."""
     from exitwave.tem import check_nu

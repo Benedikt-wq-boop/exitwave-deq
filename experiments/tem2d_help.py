@@ -20,7 +20,9 @@ STEPS = [
      """- M: size of the simulated TEM images; n x n: reconstruction grid. The label below shows the memory
   estimate and turns red above 80 % of your RAM (n = 128 needs ~50 GB: keep n <= 64 on 32 GB).
 - K: number of defocus images per exit wave; dfmax: their defocus range; nu: shrinkage strength. The defaults
-  (K = 8, dfmax = 1, nu = 0.01) are the Chapter 6 configuration.
+  (K = 8, dfmax = 1, nu = 0.01, smooth shrinkage) are the Chapter 6 configuration; "shrinkage" switches to the
+  soft threshold of the original model, and the matching regulariser (shown below the choice) is used
+  automatically (its "?" explains both).
 - The instrument is fixed when you train; changing it afterwards needs a new training run."""),
     ("Choose the training data: distribution, number of samples, seed, training iterations and, optionally, noise "
      "(Poisson with a dose in e-/pixel, filter on).",
@@ -87,8 +89,9 @@ A data-only first estimate psi0 (anchor) is computed. The implicit layer then fi
 
     psi* = Phi S( Phi^H u(psi*) ),    u(psi) = (psi - tau grad D(psi)) / (1 + tau rho) + mu psi0
 
-by Picard iteration (a contraction, factor c < 1). D measures the misfit to the data, S is a smooth shrinkage
-with threshold kappa (set by nu), Phi is the unitary dictionary.
+by Picard iteration (a contraction, factor c < 1). D measures the misfit to the data, S is the shrinkage with
+threshold kappa (set by nu): smooth shrinkage by default or the soft threshold, each with its own regulariser
+(topic "Shrinkage: smooth shrinkage or soft threshold"), Phi is the unitary dictionary.
 
 ## 5. Training
 Phi is trained (Algorithm 6.1) to minimise the mean of 1/2 ||psi* - psi_true||^2 over the training images,
@@ -226,6 +229,52 @@ anchor error + data/noise term + shrinkage term. Always satisfied in the experim
   (results/tem2d_bias_n64_K8.json). Values above 0.1 are untested; the window asks before training with them.
 """)
 
+topic("shrinkage", "Shrinkage: smooth shrinkage or soft threshold", """
+# Shrinkage: smooth shrinkage or soft threshold
+
+You choose the shrinkage; the corresponding regulariser of the thesis is then used automatically (it is shown
+under the choice). The reason: the layer is a proximal-gradient step of an energy E = D + R, where D measures
+the misfit to the data and R is the regulariser, and the shrinkage S in the layer is the proximal map of R. Each
+shrinkage therefore belongs to exactly one regulariser. Both act on the code z = Phi^H psi and both keep the anchor term (rho/2) ||z - z0||^2 with
+z0 = Phi^H psi0; the anchor psi0 itself (spectral start + Gerchberg-Saxton) uses only the data and is identical
+for both choices. The threshold is the same for both:
+
+    kappa = tau lambda / (1 + tau rho) = nu mu,      lambda = nu rho
+
+## Soft threshold (the original regulariser, Chapters 1-5)
+    regulariser:  R(z) = lambda ||z||_1 + (rho/2) ||z - z0||^2,      ||z||_1 = sum_i |z_i|
+    shrinkage:    S_kappa(w) = w * max(0, 1 - kappa / |w|)
+- Coefficients with |w| <= kappa become exactly 0, larger ones lose exactly kappa in modulus: sparse codes.
+- Not differentiable on the circles |w| = kappa (the "kink"). The gradient theory of Chapter 3 therefore needs
+  strict complementarity (Assumption 3.1: no code coefficient exactly at |u| = kappa) and works on one smooth
+  piece, i.e. with a fixed set of active coefficients ((S2)-(S3)).
+- The training log shows both conditions for every step: "kink" = distance of the closest coefficient to the
+  kink in units of kappa (must be > 0), "active_changes" = coefficients that switched between zero and non-zero
+  since the previous step. A summary follows after training. The Armijo test certifies every accepted decrease
+  of the loss regardless.
+- The output is guaranteed non-zero for every dictionary only if nu < ||psi0||_2 / sqrt(N).
+
+## Smooth shrinkage (Chapter 6, the default)
+    regulariser:  R_tau(z) = ((1 + tau rho) / tau) sum_i phi_kappa(z_i) + (rho/2) ||z - z0||^2
+    shrinkage:    S~_kappa(w) = w (1 - kappa / sqrt(|w|^2 + kappa^2))
+- phi_kappa is convex and kappa-Lipschitz, grows like kappa |w| for large coefficients (there it acts like the
+  soft threshold, since ((1 + tau rho) / tau) kappa = lambda) and penalises small coefficients less. No
+  coefficient is set exactly to 0.
+- Infinitely differentiable: no kinks and no active sets, so the whole theory holds without the two extra
+  conditions above (Chapter 6, Proposition "Global smoothness of the training loss").
+- The regulariser depends on tau: halving tau moves the fixed point by ~4e-5 (soft threshold: 5e-13). The
+  layer always uses tau = tau*, so this does not matter here.
+
+## Which one to choose
+- Accuracy: on the same data and anchor both give the same error within 1 % for nu <= 0.03; at nu = 0.1 the
+  soft threshold is 6-7 % worse (Chapter 6 table; 2D and training at nu = 0.01: within 0.6 %,
+  results/soft_check.json). The error is in both cases mainly the shrinkage bias (about 2.6 nu, topic "Why the
+  error is not zero").
+- Smooth shrinkage: the default, with guarantees that need no extra conditions.
+- Soft threshold: the original model of Chapters 1-5 with exactly sparse codes; check the two conditions in the
+  training log.
+""")
+
 topic("grid", "Detector size M, grid n and memory", """
 # Detector M x M and reconstruction grid n x n
 
@@ -313,6 +362,9 @@ One log line per iteration:
 - step: accepted after an Armijo line search that subtracts the error bars of both losses (Prop. 6.6);
   Phi <- Phi Cay(-alpha S) keeps Phi exactly unitary.
 - Stop ends training after the current step; the model is the last accepted Phi.
+- Soft threshold only: kink = distance of the closest code coefficient to |u| = kappa in units of kappa, and
+  active_changes = coefficients that switched between zero and non-zero since the previous step (the two
+  conditions of the soft-threshold theory, topic "Shrinkage: smooth shrinkage or soft threshold").
 """)
 
 topic("distributions", "Exit-wave distributions", """
@@ -362,5 +414,5 @@ red positive, symmetric range +-max|difference| printed under the panel. The wav
 global phase before display (as in the error).
 """)
 
-ORDER = ["start", "overview", "errors", "noise", "filter", "bias", "test_figure", "training", "grid", "defocus", "anchor",
-         "distributions"]
+ORDER = ["start", "overview", "errors", "noise", "filter", "bias", "shrinkage", "test_figure", "training", "grid",
+         "defocus", "anchor", "distributions"]

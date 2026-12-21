@@ -29,6 +29,8 @@ class TEMConfig:
     K: int = 8                     # defocus images
     dfmax: float = 1.0             # Delta f_j evenly spaced in [0, dfmax]
     nu: float = 0.01               # lambda = nu * rho
+    smooth: bool = True            # True: smooth shrinkage (prox of the smooth regulariser R_tau, Chapter 6, default);
+                                   # False: soft threshold (prox of the original lambda ||Phi^H psi||_1, Chapters 1-5)
     train_kind: str = "gaussian"   # problems.KINDS_2D
     train_samples: int = 16
     train_seed: int = 1
@@ -76,6 +78,10 @@ def bandlimit(img, n):
     for j in range(img.shape[0]):                       # one image at a time: memory O(M^2)
         out[j] = torch.fft.ifft2(torch.fft.fft2(img[j]) * mask).real
     return out
+
+
+def shrinkage_label(smooth):
+    return "smooth shrinkage" if smooth else "soft threshold"
 
 
 def noise_label(model, level, filt=True):
@@ -202,7 +208,7 @@ class TEMExperiment:
         self.cfg, self.log = cfg, log
         self.N = cfg.n * cfg.n
         self.op = ForwardOp(phase_factors_2d(cfg.n, cfg.K, cfg.dfmax))
-        self.m = ExitWaveDEQ(self.op, Hyper(nu=cfg.nu))
+        self.m = ExitWaveDEQ(self.op, Hyper(nu=cfg.nu, smooth=cfg.smooth))
         self.Phi = torch.eye(self.N, dtype=CT)
         self._Phi0 = None
         self._models = {cfg.dfmax: (self.op, self.m)}
@@ -215,7 +221,7 @@ class TEMExperiment:
         dfmax = self.cfg.dfmax if dfmax is None else float(dfmax)
         if dfmax not in self._models:
             op = ForwardOp(phase_factors_2d(self.cfg.n, self.cfg.K, dfmax))
-            m = ExitWaveDEQ(op, Hyper(nu=self.cfg.nu))
+            m = ExitWaveDEQ(op, Hyper(nu=self.cfg.nu, smooth=self.cfg.smooth))
             assert all(abs(getattr(m, a) - getattr(self.m, a)) <= 1e-12 * abs(getattr(self.m, a))
                        for a in ("tau", "L_S", "rho", "lam", "mu", "kappa", "c"))
             self._models[dfmax] = (op, m)
@@ -285,8 +291,17 @@ class TEMExperiment:
         self.summary.update(train_seconds=time.perf_counter() - t0, steps=len(self.hist),
                             layer_err_Phi=rel_err_per_sample(ps, d["t"]).mean().item(),
                             unitarity=(self.Phi.mH @ self.Phi - I).norm().item())
-        self.log(f"trained {len(self.hist)} iterations in {self.summary['train_seconds']:.0f} s: train error "
+        self.log(f"trained {len(self.hist)} iterations in {self.summary['train_seconds']:.0f} s "
+                 f"({shrinkage_label(c.smooth)}): train error "
                  f"{self.summary['layer_err_I']:.4e} -> {self.summary['layer_err_Phi']:.4e}")
+        if not c.smooth and self.hist:                   # conditions of the soft-threshold theory (Chapter 3)
+            margin = min(h["kink_margin"] for h in self.hist)
+            changes = sum(h["active_changes"] or 0 for h in self.hist)
+            self.summary.update(min_kink_margin=margin, active_set_changes=changes)
+            self.log(f"soft threshold: closest code coefficient to the kink |u| = kappa: {margin:.2e} kappa "
+                     f"(strict complementarity holds if > 0); active-set changes during training: {changes}"
+                     + ("" if changes == 0 else " (the gradient theory of Chapter 3 assumes none; the Armijo "
+                                                "test still certified every accepted decrease)"))
         self.evaluate_training(ps_I, ps)
 
     @torch.no_grad()

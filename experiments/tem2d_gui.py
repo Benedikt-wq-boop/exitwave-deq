@@ -35,7 +35,7 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from exitwave.problems import KINDS_2D
 from exitwave.tem import (GB, NOISE_MODELS, NU_TESTED, TEMConfig, TEMExperiment, check_nu, mem_estimate,
-                          noise_label)
+                          noise_label, shrinkage_label)
 from exitwave.figures import training_errors_scene, comparison_scene, comparison_panel_for_width, to_svg
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 from tem2d_help import GETTING_STARTED_TIP, ORDER, TOPICS
@@ -50,6 +50,10 @@ DESCRIPTIONS = {
     "sparse_identity": "CN(0,1), fraction 'sparsity' non-zero (sparse for Phi = I)",
     "sparse_dict": "Phi0 z, z sparse; hidden unitary Phi0 from 'hidden Phi0 seed'",
     "weak_phase_object": "exp(i * phase * smooth field); anchor auto = flat + GS500",
+}
+REGULARISERS = {                 # regulariser implied by the shrinkage (the shrinkage is its proximal map); z = Phi^H psi
+    False: "regulariser (Chapters 1\u20135): \u03bb\u2016z\u2016\u2081 + \u03c1/2 \u2016z \u2212 z\u2070\u2016\u00b2",
+    True: "regulariser (Chapter 6): (1+\u03c4\u03c1)/\u03c4 \u03a3 \u03c6_\u03ba(z\u1d62) + \u03c1/2 \u2016z \u2212 z\u2070\u2016\u00b2",
 }
 PANEL = 180                      # image panel size in the window (pixels)
 PANEL_SVG = 300                  # ... and in the exported SVG
@@ -348,8 +352,12 @@ class App:
         self._field(g, 2, "defocus images K", "K", d.K, "spin", (2, 32))
         self._field(g, 3, "defocus range: dfmax", "dfmax", d.dfmax, help="defocus")
         self._field(g, 4, "nu (lambda = nu rho)", "nu", d.nu, help="bias")
+        self._field(g, 5, "shrinkage", "shrinkage", shrinkage_label(d.smooth), "combo",
+                    [shrinkage_label(True), shrinkage_label(False)], help="shrinkage")
+        self.reg_lbl = ttk.Label(g, text="", foreground="#555", wraplength=340, justify="left")
+        self.reg_lbl.grid(row=6, column=0, columnspan=2, sticky="w")     # regulariser implied by the choice
         self.mem_lbl = ttk.Label(g, text="", foreground="#555")
-        self.mem_lbl.grid(row=5, column=0, columnspan=2, sticky="w")
+        self.mem_lbl.grid(row=7, column=0, columnspan=2, sticky="w")
 
         g = ttk.LabelFrame(f, text="Training data", padding=6)
         g.grid(row=1, column=0, sticky="ew", pady=(6, 0))
@@ -399,6 +407,7 @@ class App:
             self.v[name].trace_add("write", lambda *_: self._update_n())
         for name in ("n", "train_samples"):
             self.v[name].trace_add("write", lambda *_: self._update_mem())
+        self.v["shrinkage"].trace_add("write", lambda *_: self._describe())
         self.v["train_kind"].trace_add("write", lambda *_: self._describe())
         self.v["test_kind"].trace_add("write", lambda *_: self._describe())
         self._describe()
@@ -492,6 +501,7 @@ class App:
 
     # ------------------------------------------------------------------ helpers
     def _describe(self):
+        self.reg_lbl.configure(text=REGULARISERS[self.v["shrinkage"].get() == shrinkage_label(True)])
         self.train_desc.configure(text=DESCRIPTIONS.get(self.v["train_kind"].get(), ""))
         self.test_desc.configure(text=DESCRIPTIONS.get(self.v["test_kind"].get(), ""))
 
@@ -521,7 +531,8 @@ class App:
         v = self.v
         noise, level, filt = self._noise("train_")
         cfg = TEMConfig(M=int(v["M"].get()), n=int(v["n"].get()), K=int(v["K"].get()),
-                        dfmax=float(v["dfmax"].get()), nu=float(v["nu"].get()), train_kind=v["train_kind"].get(),
+                        dfmax=float(v["dfmax"].get()), nu=float(v["nu"].get()),
+                        smooth=v["shrinkage"].get() == shrinkage_label(True), train_kind=v["train_kind"].get(),
                         train_samples=int(v["train_samples"].get()), train_seed=int(v["train_seed"].get()),
                         sparsity=float(v["sparsity"].get()), phase=float(v["phase"].get()),
                         dict_seed=int(v["dict_seed"].get()), anchor=v["anchor"].get(),
@@ -679,7 +690,8 @@ class App:
 
     def _trained(self, ex):
         c, s = ex.cfg, ex.summary
-        self.model_lbl.configure(text=f"model: n={c.n} (N={ex.N}), M={c.M}, K={c.K}, dfmax={c.dfmax}, nu={c.nu}; "
+        self.model_lbl.configure(text=f"model: n={c.n} (N={ex.N}), M={c.M}, K={c.K}, dfmax={c.dfmax}, nu={c.nu}, "
+                                      f"{shrinkage_label(c.smooth)}; "
                                       f"trained on {c.train_samples} x {c.train_kind} (seed {c.train_seed}), "
                                       f"{s['steps']} certified steps; train error {s['layer_err_I']:.4f} -> "
                                       f"{s['layer_err_Phi']:.4f}")
@@ -728,7 +740,7 @@ class App:
         c = self.ex.cfg
         nz = "" if c.noise == "none" else f" ({noise_label(c.noise, c.noise_level, c.noise_filter)})"
         return (f"model: {c.train_samples} \u00d7 {c.train_kind}{nz}, {len(self.ex.hist)} steps, n = {c.n}, "
-                f"K = {c.K}, \u0394f \u2208 [0, {c.dfmax:g}], \u03bd = {c.nu}")
+                f"K = {c.K}, \u0394f \u2208 [0, {c.dfmax:g}], \u03bd = {c.nu}, {shrinkage_label(c.smooth)}")
 
     def _training_scene(self, metric, width=780, height=420):
         return training_errors_scene(self.ex.summary["per_sample"], metric, model=self._model_tag(),

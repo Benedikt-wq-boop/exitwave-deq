@@ -40,13 +40,17 @@ def _loss_bar(err, per):
 def train(m, g, psi0, target, Phi0=None, iters=60, n_max=30, polar_every=20, log=None, stop=None):
     """Full-batch certified training.  g (B,K,N) transformed data, psi0 (B,N) anchors, target (B,N)
     normalised and phase-normalised targets.  stop: optional callable, checked before every iteration;
-    returning True ends training after the last accepted step.  Returns (Phi, history)."""
+    returning True ends training after the last accepted step.  Returns (Phi, history).
+    Soft threshold only (diagnostics, the algorithm is unchanged): every record also holds
+    kink_margin = min_i ||u_i| - kappa| / kappa (strict complementarity, Assumption 3.1, needs > 0) and
+    active_changes = number of code coefficients whose active status |u_i| > kappa changed since the previous
+    iterate (Chapter 3 analyses one smooth piece, i.e. a fixed active set)."""
     hp = m.hp
     N = psi0.shape[1]
     Phi = torch.eye(N, dtype=psi0.dtype) if Phi0 is None else Phi0.clone()
     psi, pic, err = m.solve(Phi, g, psi0)
     L, per = m.loss(psi, target)
-    hist = []
+    hist, prev_act = [], None
     for k in range(iters):
         if stop is not None and stop():
             break
@@ -54,10 +58,18 @@ def train(m, g, psi0, target, Phi0=None, iters=60, n_max=30, polar_every=20, log
         lin = m.linearise(psi, Phi, g, psi0)
         S, info = certified_direction(m, lin, Phi, psi - target, n_max)
         rec = dict(k=k, loss=L.item(), picard=pic, **info)
+        extra = ""
+        if not hp.smooth:
+            act = lin["act"]
+            rec.update(kink_margin=(lin["margin"].min() / m.kappa).item(),
+                       active_changes=None if prev_act is None else int((act != prev_act).sum()))
+            prev_act = act
+            extra = (f" kink={rec['kink_margin']:.2e}kappa"
+                     + ("" if rec["active_changes"] is None else f" active_changes={rec['active_changes']}"))
         hist.append(rec)
         if log:
             log(f"k={k:3d} loss={L.item():.6e} |S|={info['gnorm']:.3e} eps={info['eps_hat']:.3e} "
-                f"order={info['order']} {info['status']}")
+                f"order={info['order']} {info['status']}{extra}")
         if info["status"] != "step":
             break
         gn = info["gnorm"]
