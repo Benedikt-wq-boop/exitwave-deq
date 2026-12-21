@@ -66,15 +66,3 @@ experiments/    research scripts and the option window
 results/        JSON outputs of the experiments
 docs/           thesis, Chapter 6, notes
 ```
-
-Details for every file: `CLAUDE.md`.
-
-## Using it with Claude Code
-
-Open the folder in VS Code (File › Open Folder) and start Claude Code. It reads `CLAUDE.md` automatically; the
-rest of the context is in `docs/`. Example prompts for the open tasks listed in `CLAUDE.md`:
-
-- "Read CLAUDE.md and docs/notes/findings.md, then summarise the open tasks and propose a plan for task 2
-  (dictionary learning that finds structure)."
-- "Implement the O(m²N) batch norm of Lemma 6.8 in certified_direction and verify it against the dense S."
-- "Implement the phase normalisation with a = e₀ (open task 5) and compare it with a = 1/√N on weak phase objects."
